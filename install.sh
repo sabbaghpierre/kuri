@@ -5,6 +5,30 @@ set -euo pipefail
 
 die() { echo "install.sh: $*" >&2; exit 1; }
 
+# Kuri draws SVG icons with librsvg, which most desktops already have.
+offer_librsvg() {
+  if compgen -G '/usr/lib*/librsvg-2.so.2' || compgen -G '/usr/lib/*/librsvg-2.so.2'; then
+    return
+  fi >/dev/null
+  local install
+  if command -v apt-get; then install="apt-get install -y librsvg2-2"
+  elif command -v dnf; then install="dnf install -y librsvg2"
+  elif command -v zypper; then install="zypper install -y librsvg-2-2"
+  elif command -v pacman; then install="pacman -S --noconfirm librsvg"
+  elif command -v xbps-install; then install="xbps-install -y librsvg"
+  else return 0
+  fi >/dev/null
+  command -v sudo >/dev/null || return 0
+
+  { : </dev/tty; } 2>/dev/null || return 0 # Nobody is there to answer.
+  local answer
+  echo "Some app icons need librsvg, which is not installed."
+  read -rp "Run \"sudo $install\"? [y/N] " answer </dev/tty || return 0
+  [[ "$answer" == [yY]* ]] || return 0
+  # shellcheck disable=SC2086
+  sudo $install </dev/tty || echo "Could not install librsvg; Kuri works without it."
+}
+
 main() {
   [[ "$(uname -s)" == Linux ]] || die "kuri only runs on Linux"
   local asset
@@ -26,6 +50,8 @@ main() {
   mkdir -p "$bin"
   install -m 755 "$tmp/$asset" "$bin/kuri"
   echo "Installed $("$bin/kuri" --version) in $bin"
+
+  offer_librsvg
 
   case ":$PATH:" in
     *":$bin:"*) echo "Try: kuri add localsend/localsend" ;;

@@ -9,6 +9,7 @@ import 'common.dart';
 import 'desktop.dart';
 import 'download.dart';
 import 'releases.dart';
+import 'svg.dart';
 
 Future<void> add(String target, {String? name, String? asset}) =>
     withStaging((dir) async {
@@ -330,7 +331,16 @@ Future<({int problems, int repairable})> doctor({required bool fix}) async {
     );
   }
 
-  for (final app in App.all()) {
+  final apps = App.all();
+  if (apps.any((app) => app.icon?.endsWith('.svg') ?? false) && !canDrawSvg()) {
+    report(
+      'librsvg is missing, so some icons in Kuri show only a letter: install '
+      'librsvg2-2 (Debian, Ubuntu), librsvg2 (Fedora), librsvg-2-2 (openSUSE) '
+      'or librsvg (Arch, Void)',
+    );
+  }
+
+  for (final app in apps) {
     try {
       AppImage.open(app.file);
     } on Exception catch (e) {

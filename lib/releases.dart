@@ -226,7 +226,7 @@ Future<List<Release>?> _gitHubAssets(
   String repo,
   String tag,
 ) async {
-  final page = await _gitHubPage(
+  final page = await gitHubPage(
     '$owner/$repo/releases/expanded_assets/${Uri.encodeComponent(tag)}',
   );
   if (page == null) return null;
@@ -267,7 +267,7 @@ Future<String?> _latestStableTag(String owner, String repo) async {
       _failGitHub(response.statusCode);
     }
     if (location == null) return null;
-    final tag = _tagIn(location);
+    final tag = tagIn(location);
     if (tag != null) return tag;
     uri = uri.resolve(location);
   }
@@ -279,7 +279,7 @@ Future<String?> _newestTag(String owner, String repo) async =>
 
 /// Lists the tags of recent releases, newest first.
 Future<Iterable<String>> _feedTags(String owner, String repo) async {
-  final feed = await _gitHubPage('$owner/$repo/releases.atom') ?? '';
+  final feed = await gitHubPage('$owner/$repo/releases.atom') ?? '';
   return RegExp('<link rel="alternate"[^>]*/releases/tag/([^"]+)"')
       .allMatches(feed)
       .map((match) => Uri.decodeComponent(match[1]!));
@@ -293,7 +293,7 @@ int? _parseSize(String row) {
   return (double.parse(match[1]!) * units[match[2]]!).round();
 }
 
-String? _tagIn(String text) {
+String? tagIn(String text) {
   final tag = RegExp('/releases/tag/([^"?#]+)').firstMatch(text)?[1];
   return tag == null ? null : Uri.decodeComponent(tag);
 }
@@ -308,7 +308,7 @@ bool _isAppImage(Release asset) =>
     asset.assetName.toLowerCase().endsWith('.appimage');
 
 /// Returns the page, or null when it does not exist.
-Future<String?> _gitHubPage(String path) async {
+Future<String?> gitHubPage(String path) async {
   final response = await httpGet(Uri.parse('https://github.com/$path'));
   if (response.statusCode == 404) return null;
   if (response.statusCode != 200) {

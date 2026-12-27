@@ -4,11 +4,24 @@ import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 import 'package:image/image.dart' as img;
 
+(DynamicLibrary rsvg, DynamicLibrary cairo) _openLibraries() => (
+  DynamicLibrary.open('librsvg-2.so.2'),
+  DynamicLibrary.open('libcairo.so.2'),
+);
+
+bool canDrawSvg() {
+  try {
+    _openLibraries();
+    return true;
+  } on ArgumentError {
+    return false;
+  }
+}
+
 /// Draws an SVG in a square of [size] pixels, using the librsvg and cairo
-/// libraries that Linux desktops already have. Throws when it cannot.
+/// libraries that most Linux desktops already have. Throws when it cannot.
 img.Image drawSvg(Uint8List svg, int size) {
-  final rsvg = DynamicLibrary.open('librsvg-2.so.2');
-  final cairo = DynamicLibrary.open('libcairo.so.2');
+  final (rsvg, cairo) = _openLibraries();
   final load = rsvg
       .lookupFunction<
         Pointer Function(Pointer<Uint8>, Size, Pointer),

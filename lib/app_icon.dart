@@ -43,10 +43,15 @@ void detectImages() {
 
 /// Shows an app's icon, or its first letter when the icon cannot be drawn.
 class AppIcon extends StatelessComponent {
-  const AppIcon(this.app, {super.key, this.pixelated = false});
+  const AppIcon(
+    this.app, {
+    super.key,
+    required this.width,
+    this.pixelated = false,
+  });
 
   /// In terminal cells, which are about twice as tall as they are wide.
-  static const width = 16, height = 8;
+  final int width;
 
   final App app;
 
@@ -55,6 +60,7 @@ class AppIcon extends StatelessComponent {
 
   @override
   Component build(BuildContext context) {
+    final height = width ~/ 2;
     final letter = Container(
       width: 1.0 * width,
       height: 1.0 * height,
@@ -72,9 +78,11 @@ class AppIcon extends StatelessComponent {
     final icon = app.icon;
     if (icon == null) return letter;
     final asBlocks = pixelated || !_showsImages;
+    // Block characters show one pixel per column and two per row.
+    final size = asBlocks ? width : 160;
     // ignore: experimental_member_use
     return Image(
-      image: _IconImage(icon, app.updatedAt, asBlocks: asBlocks),
+      image: _IconImage(icon, app.updatedAt, size, asBlocks: asBlocks),
       width: width,
       height: height,
       protocol: asBlocks ? ImageProtocol.unicodeBlocks : ImageProtocol.kitty,
@@ -86,21 +94,25 @@ class AppIcon extends StatelessComponent {
 }
 
 class _IconImage extends ImageProvider {
-  const _IconImage(this.path, this.updatedAt, {required this.asBlocks});
+  const _IconImage(
+    this.path,
+    this.updatedAt,
+    this.size, {
+    required this.asBlocks,
+  });
 
   final String path;
   final DateTime updatedAt;
+  final int size;
   final bool asBlocks;
 
   @override
   Future<ImageData> resolve() {
-    final path = this.path, asBlocks = this.asBlocks;
-    return Isolate.run(() => _load(path, asBlocks));
+    final path = this.path, size = this.size, asBlocks = this.asBlocks;
+    return Isolate.run(() => _load(path, size, asBlocks));
   }
 
-  static Future<ImageData> _load(String path, bool asBlocks) async {
-    // Block characters show one pixel per column and two per row.
-    final size = asBlocks ? AppIcon.width : 160;
+  static Future<ImageData> _load(String path, int size, bool asBlocks) async {
     final bytes = await File(path).readAsBytes();
     final decoded = path.endsWith('.svg')
         ? drawSvg(bytes, 256)
@@ -132,8 +144,9 @@ class _IconImage extends ImageProvider {
       other is _IconImage &&
       other.path == path &&
       other.updatedAt == updatedAt &&
+      other.size == size &&
       other.asBlocks == asBlocks;
 
   @override
-  int get hashCode => Object.hash(path, updatedAt, asBlocks);
+  int get hashCode => Object.hash(path, updatedAt, size, asBlocks);
 }

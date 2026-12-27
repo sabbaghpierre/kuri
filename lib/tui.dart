@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import 'actions.dart';
 import 'app.dart';
 import 'app_icon.dart';
+import 'changelog.dart';
 import 'common.dart' as common;
 
 Future<void> runTui(String version) async {
@@ -50,7 +51,8 @@ const _bold = TextStyle(fontWeight: FontWeight.bold);
 const _mutedText = TextStyle(color: _muted);
 
 /// The height of an app in the list: its icon and an empty line.
-const _rowHeight = AppIcon.height + 1;
+const _rowHeight = _listIconWidth ~/ 2 + 1;
+const _listIconWidth = 12;
 
 /// A running or finished task, shown in place of the app details.
 class _Activity {
@@ -85,8 +87,12 @@ class KuriTui extends StatefulComponent {
 
 class _KuriTuiState extends State<KuriTui> {
   final _scroll = ScrollController();
+  final _detailsScroll = ScrollController();
   final _checks = <String, UpdateCheck>{};
   final _checking = <String, Future<void>>{};
+
+  /// By [_changelogKey]; null while loading or not found.
+  final _changelogs = <(String, String, Uri?), String?>{};
   var _apps = <App>[];
   var _selected = 0;
   _Activity? _activity;
@@ -128,13 +134,38 @@ class _KuriTuiState extends State<KuriTui> {
         _check(app);
       }
     }
+    _loadChangelog();
   });
 
   void _check(App app) {
     _checking[app.id] = checkForUpdate(app).then((check) {
       _checking.remove(app.id);
       _refresh(() => _checks[app.id] = check);
+      _loadChangelog();
     });
+  }
+
+  /// The update source, version and link of the build whose changelog matters:
+  /// the update, or else what is installed.
+  (String, String, Uri?) _changelogKey(App app) {
+    final update = _checks[app.id]?.release;
+    final version = update?.version ?? app.current.version;
+    return (app.updateInfo ?? '', version, update?.url);
+  }
+
+  /// Loads the selected app's changelog once its update check is done.
+  Future<void> _loadChangelog() async {
+    final app = _app;
+    if (app == null || !_checks.containsKey(app.id)) return;
+    final key = _changelogKey(app);
+    if (_changelogs.containsKey(key)) return;
+    _changelogs[key] = null;
+    try {
+      final text = await findChangelog(key.$1, key.$2, key.$3);
+      _refresh(() => _changelogs[key] = text);
+    } on Exception {
+      _changelogs.remove(key); // Tried again when the app is next selected.
+    }
   }
 
   /// Runs [action] and shows its output. [apps] are the ones it changes, which
@@ -194,6 +225,8 @@ class _KuriTuiState extends State<KuriTui> {
   void _select(int index) {
     if (_apps.isEmpty) return;
     _refresh(() => _selected = index.clamp(0, _apps.length - 1));
+    _detailsScroll.scrollToStart();
+    _loadChangelog();
     _scroll.ensureIndexVisible(index: _selected);
   }
 
@@ -344,6 +377,10 @@ class _KuriTuiState extends State<KuriTui> {
       _select(_selected + 1);
     } else if (key == LogicalKey.arrowUp || event.character == 'k') {
       _select(_selected - 1);
+    } else if (key == LogicalKey.pageDown) {
+      _detailsScroll.pageDown();
+    } else if (key == LogicalKey.pageUp) {
+      _detailsScroll.pageUp();
     } else if (event.character == 'q') {
       _quit();
     } else {
@@ -532,16 +569,21 @@ class _KuriTuiState extends State<KuriTui> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                selected ? List.filled(AppIcon.height, '▌').join('\n') : ' ',
+                selected ? List.filled(_rowHeight - 1, '▌').join('\n') : ' ',
                 style: const TextStyle(color: _accent),
               ),
-              AppIcon(app, key: ValueKey(app.id), pixelated: true),
+              AppIcon(
+                app,
+                key: ValueKey(app.id),
+                width: _listIconWidth,
+                pixelated: true,
+              ),
               const SizedBox(width: 2),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const SizedBox(height: AppIcon.height / 2 - 1),
+                    const SizedBox(height: 1),
                     Text(
                       app.name,
                       style: selected
@@ -600,6 +642,8 @@ class _KuriTuiState extends State<KuriTui> {
   Component _details(App app) {
     final check = _checks[app.id];
     final (label, color) = _status(app);
+    final changelogKey = _changelogKey(app);
+    final changelog = _changelogs[changelogKey];
     final facts = {
       'Version': app.current.version,
       'Previous': app.previous?.version ?? 'none',
@@ -617,11 +661,12 @@ class _KuriTuiState extends State<KuriTui> {
             // Outside the scroll view, as image icons cannot be cut off.
             if (constraints.maxHeight >= 18) ...[
               const SizedBox(height: 1),
-              AppIcon(app, key: ValueKey('${app.id}-large')),
+              AppIcon(app, key: ValueKey('${app.id}-large'), width: 16),
               const SizedBox(height: 1),
             ],
             Expanded(
               child: SingleChildScrollView(
+                controller: _detailsScroll,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -642,6 +687,24 @@ class _KuriTuiState extends State<KuriTui> {
                           Expanded(child: Text(value)),
                         ],
                       ),
+                    if (changelog != null) ...[
+                      const SizedBox(height: 1),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              "What's new in ${changelogKey.$2}",
+                              style: _bold,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          const Text(' PgUp/PgDn', style: _mutedText),
+                        ],
+                      ),
+                      const SizedBox(height: 1),
+                      Text(changelog),
+                    ],
                   ],
                 ),
               ),
