@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1200, height=500" />
+    <title>Kuri demo</title>
+    <!-- Render: npx hyperframes render --format gif --fps 15 --output demo.gif -->
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      body { width: 1200px; height: 500px; overflow: hidden; background: #e9dfcf; }
+      #root {
+        position: relative; width: 1200px; height: 500px; overflow: hidden;
+        background: #e9dfcf; color: #3a2018; font-family: Menlo, monospace;
+      }
+      #terminal {
+        position: absolute; left: 36px; top: 36px; width: 696px; height: 428px;
+        padding: 30px 34px; border-radius: 14px; background: #2b1812; color: #d9c4b0;
+        font-size: 20px; line-height: 34px;
+      }
+      .command, .output { white-space: pre; }
+      .command { height: 34px; display: flex; color: #fff6ea; }
+      .command:not(:first-child) { margin-top: 16px; }
+      .prompt { color: #e8a15c; }
+      .typed { display: block; overflow: hidden; width: 0; }
+      .cursor { width: 11px; height: 24px; margin: 5px 0 0 2px; background: #e8a15c; opacity: 0; }
+      .output { height: 34px; opacity: 0; }
+      #menu { position: absolute; left: 768px; top: 36px; width: 396px; height: 428px; }
+      #brand { display: flex; align-items: center; gap: 14px; font-size: 40px; font-weight: 700; }
+      #grid {
+        position: absolute; left: 0; top: 92px; width: 396px;
+        display: grid; grid-template-columns: repeat(3, 108px); gap: 36px;
+      }
+      .slot { width: 108px; height: 108px; border-radius: 26px; background: #d8c9b2; }
+      #app {
+        position: absolute; left: 144px; top: 92px; width: 108px; height: 108px;
+        border-radius: 26px; background: #a4482a; color: #fff6ea;
+        display: grid; place-items: center; font-size: 52px; font-weight: 700;
+      }
+      .version {
+        position: absolute; left: 98px; top: 205px; width: 200px;
+        text-align: center; font-size: 18px; line-height: 26px; opacity: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="14" data-width="1200" data-height="500">
+      <div id="terminal">
+        <div class="command"><span class="prompt">$ </span><span class="typed">kuri add localsend/localsend</span><i class="cursor"></i></div>
+        <div class="output">Installed LocalSend 1.19.0 as "localsend"</div>
+        <div class="command"><span class="prompt">$ </span><span class="typed">kuri update</span><i class="cursor"></i></div>
+        <div class="output">localsend: 1.19.0 → 1.19.1</div>
+        <div class="command"><span class="prompt">$ </span><span class="typed">kuri rollback localsend</span><i class="cursor"></i></div>
+        <div class="output">localsend: back to 1.19.0 and pinned</div>
+        <div class="output">Run "kuri unpin localsend" to allow updates again</div>
+        <div class="command"><span class="prompt">$ </span><span class="typed">kuri remove localsend</span><i class="cursor"></i></div>
+        <div class="output">Removed LocalSend</div>
+      </div>
+      <div id="menu">
+        <div id="brand">
+          <svg width="52" height="52" viewBox="0 0 52 52">
+            <path d="M26 3C29 11 48 15 48 31C48 43 38 48 26 48S4 43 4 31C4 15 23 11 26 3Z" fill="#a4482a" />
+            <path d="M5 35C14 30 38 30 47 35C45 44 36 48 26 48S7 44 5 35Z" fill="#e8b77e" />
+          </svg>
+          <span>kuri</span>
+        </div>
+        <div id="grid">
+          <div class="slot"></div><div class="slot"></div><div class="slot"></div>
+          <div class="slot"></div><div class="slot"></div><div class="slot"></div>
+        </div>
+        <div id="app">L</div>
+        <div class="version" id="v1">1.19.0</div>
+        <div class="version" id="v2">1.19.1</div>
+        <div class="version" id="v3">1.19.0 pinned</div>
+      </div>
+    </div>
+    <script>
+      window.__timelines = window.__timelines || {};
+      const tl = gsap.timeline({ paused: true });
+      const commands = [...document.querySelectorAll(".command")];
+      const starts = [0.4, 3.7, 6.3, 9.8];
+      const done = commands.map((command, i) => {
+        const typed = command.querySelector(".typed");
+        const cursor = command.querySelector(".cursor");
+        const length = typed.textContent.length;
+        const typing = length * 0.045;
+        const end = starts[i] + typing + 0.35;
+        tl.set(command, { opacity: 1 }, starts[i] - 0.3);
+        tl.set(cursor, { opacity: 1 }, starts[i] - 0.3);
+        tl.to(typed, { width: `${length}ch`, duration: typing, ease: `steps(${length})` }, starts[i]);
+        tl.set(cursor, { opacity: 0 }, end);
+        for (let next = command.nextElementSibling; next?.className === "output"; next = next.nextElementSibling) {
+          tl.set(next, { opacity: 1 }, end);
+        }
+        return end;
+      });
+      gsap.set(commands, { opacity: 0 });
+      gsap.set("#app", { scale: 0 });
+
+      tl.to("#app", { scale: 1, duration: 0.45, ease: "back.out(1.6)" }, done[0]);
+      tl.set("#v1", { opacity: 1 }, done[0] + 0.3);
+      const swap = (from, to, at) => {
+        tl.to("#app", { rotationY: 90, duration: 0.18, ease: "power1.in" }, at);
+        tl.to("#app", { rotationY: 0, duration: 0.18, ease: "power1.out" }, at + 0.18);
+        tl.set(from, { opacity: 0 }, at + 0.18);
+        tl.set(to, { opacity: 1 }, at + 0.18);
+      };
+      swap("#v1", "#v2", done[1]);
+      swap("#v2", "#v3", done[2]);
+      tl.set("#v3", { opacity: 0 }, done[3]);
+      tl.to("#app", { scale: 0, duration: 0.35, ease: "back.in(1.4)" }, done[3]);
+      window.__timelines["main"] = tl;
+    </script>
+  </body>
+</html>
