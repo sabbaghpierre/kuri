@@ -55,9 +55,20 @@ class App {
       updateInfo = json['updateInfo'] as String?,
       updatedAt = DateTime.parse(json['updatedAt'] as String),
       pinned = json['pinned'] as bool,
+      skipsPrevious = json['skipsPrevious'] as bool? ?? _wasRolledBack(json),
       desktopFile = json['desktopFile'] as String?,
       windowClass = json['windowClass'] as String?,
       icon = json['icon'] as String?;
+
+  /// Before 0.2.1 a rollback only pinned the app.
+  static bool _wasRolledBack(Map<String, dynamic> json) =>
+      json['pinned'] as bool &&
+      json['previous'] != null &&
+      compareVersions(
+            (json['previous'] as Map)['version'] as String,
+            (json['current'] as Map)['version'] as String,
+          ) >
+          0;
 
   final String id;
   final String name;
@@ -66,6 +77,9 @@ class App {
   Build? previous;
   DateTime updatedAt;
   bool pinned = false;
+
+  /// Set by a rollback: [previous] is the newer build that the user left.
+  bool skipsPrevious = false;
   String? desktopFile;
   String? windowClass;
   String? icon;
@@ -81,6 +95,35 @@ class App {
   bool get ownsCommand =>
       FileSystemEntity.isLinkSync(command.path) &&
       command.targetSync() == file.path;
+
+  /// The update source in words.
+  String get source => switch (updateInfo?.split('|')) {
+    null => 'none',
+    ['gh-releases-zsync', final owner, final repo, ...] =>
+      'GitHub $owner/$repo',
+    [_, final url, ...] => url,
+    final other => other.join('|'),
+  };
+
+  /// Whether the user rolled back from [release].
+  Future<bool> skips(Release release) async {
+    final left = previous;
+    if (!skipsPrevious || left == null || !previousFile.existsSync()) {
+      return false;
+    }
+    if (left.releaseId == release.id) return true;
+    final digest = release.digest;
+    if (digest == null) {
+      return release.size == previousFile.lengthSync() &&
+          (left.releaseId == null || left.version == release.version);
+    }
+    final algorithm = digest.split(':').first;
+    if (!left.digests.containsKey(algorithm)) {
+      left.digests[algorithm] = await digestOf(previousFile, algorithm);
+      save();
+    }
+    return left.digests[algorithm] == digest;
+  }
 
   static List<App> all() {
     if (!_root.existsSync()) return [];
@@ -98,14 +141,18 @@ class App {
       all().where((app) => app.id == id).firstOrNull ??
       (throw KuriException('"$id" is not installed; see kuri list'));
 
+  /// Some apps replace their own file, which makes the saved details stale.
+  void noticeOwnUpdate() {
+    if (!file.lastModifiedSync().isAfter(updatedAt)) return;
+    current = Build(version: 'unknown', signingKey: current.signingKey);
+    skipsPrevious = false;
+    updatedAt = DateTime.now();
+    save();
+  }
+
   Future<bool> isCurrent(Release release) async {
     if (!file.existsSync()) return false;
-    // Some apps replace their own file, which makes the saved details stale.
-    if (file.lastModifiedSync().isAfter(updatedAt)) {
-      current = Build(version: 'unknown', signingKey: current.signingKey);
-      updatedAt = DateTime.now();
-      save();
-    }
+    noticeOwnUpdate();
     if (current.releaseId == release.id) return true;
 
     final digest = release.digest;
@@ -146,6 +193,7 @@ class App {
     'updateInfo': updateInfo,
     'updatedAt': updatedAt.toIso8601String(),
     'pinned': pinned,
+    'skipsPrevious': skipsPrevious,
     'path': file.path,
     'size': size,
     'desktopFile': desktopFile,

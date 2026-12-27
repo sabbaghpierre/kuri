@@ -46,20 +46,39 @@ class DesktopEntry {
     final iconName = entry._value('Icon');
     for (final path in [
       '.DirIcon',
-      if (iconName != null) ...['$iconName.svg', '$iconName.png'],
+      if (iconName != null) ...[
+        '$iconName.svg',
+        '$iconName.png',
+        '$iconName.svgz',
+      ],
     ]) {
       final icon = await image.extractFile(path, workDir);
-      if (icon != null && _iconExtension(icon) != null) {
+      if (icon == null) continue;
+      _unpack(icon);
+      if (_iconExtension(icon) != null) {
         return DesktopEntry._(entry.fileName, entry.content, icon);
       }
     }
     return entry;
   }
 
+  /// Unpacks a compressed SVG; anything else stays as it is.
+  static void _unpack(File icon) {
+    try {
+      final unpacked = gzip.decode(icon.readAsBytesSync());
+      icon.deleteSync(); // It may be read-only.
+      icon.writeAsBytesSync(unpacked);
+    } on FormatException {
+      return;
+    }
+  }
+
   static String? _iconExtension(File icon) {
     final start = latin1.decode(icon.readAsBytesSync().take(1024).toList());
     if (start.startsWith('\x89PNG')) return 'png';
-    if (start.contains('<svg') || start.startsWith('<?xml')) return 'svg';
+    if (start.contains('<svg') || start.startsWith(RegExp('<[?!]'))) {
+      return 'svg';
+    }
     return null;
   }
 

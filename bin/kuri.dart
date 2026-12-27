@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:args/args.dart';
 import 'package:kuri/actions.dart';
@@ -23,7 +24,7 @@ kuri: install, update, roll back and cleanly remove AppImages
   kuri update [app...] [--check]       Update apps, or only check for updates
   kuri source <app> <owner/repo | URL> Choose where an app gets its updates
       --asset <pattern>                Choose a GitHub file
-  kuri rollback <app>                  Return to the previous version and pin it
+  kuri rollback <app>                  Return to the previous version
   kuri pin <app>                       Stop updating an app
   kuri unpin <app>                     Allow updates again
   kuri remove <app> [--purge]          Remove an app; --purge also offers its data
@@ -129,25 +130,58 @@ Future<int> run(ArgResults args) async {
     case 'remove':
       await remove(App.find(target()), purge: command.flag('purge'));
     case 'doctor':
-      return await doctor(fix: command.flag('fix')) == 0 ? 0 : 1;
+      final (:problems, :repairable) = await doctor(fix: command.flag('fix'));
+      if (repairable > 0) print('Run kuri doctor --fix to repair $repairable');
+      return problems == 0 ? 0 : 1;
   }
   return 0;
 }
 
 Future<int> updateAll(List<String> ids, {required bool checkOnly}) async {
   final apps = ids.isEmpty ? App.all() : ids.map(App.find).toList();
-  final checks = apps.map(checkForUpdate).toList(); // All run at once.
-  var failed = false;
-  for (final (index, app) in apps.indexed) {
-    final check = await checks[index];
-    if (check.failed) {
-      stderr.writeln('${app.id}: ${check.message}');
-      failed = true;
+  if (apps.isEmpty) {
+    print('No apps installed');
+    return 0;
+  }
+  if (stdout.hasTerminal) stdout.write('Checking for updates…');
+  final checks = await Future.wait(apps.map(checkForUpdate));
+  if (stdout.hasTerminal) stdout.write('\r\x1b[K');
+
+  // Without names, apps that need no attention are only counted.
+  final rows = [
+    for (final (index, app) in apps.indexed)
+      if (ids.isNotEmpty ||
+          checks[index].status == .available ||
+          checks[index].status == .failed)
+        (app, checks[index]),
+  ]..sort((a, b) => a.$2.status.index.compareTo(b.$2.status.index));
+  final idWidth = longest(rows.map((row) => row.$1.id));
+  final messageWidth = longest(
+    rows
+        .where((row) => row.$2.status == .available)
+        .map((row) => row.$2.message),
+  );
+  for (final (app, check) in rows) {
+    if (check.status == .failed) {
+      stderr.writeln('${app.id.padRight(idWidth)}  ✗ ${check.message}');
       continue;
     }
-    print('${app.id}: ${check.message}');
+    final size = check.release?.size;
+    print(
+      [
+        app.id.padRight(idWidth),
+        check.message.padRight(messageWidth),
+        if (size != null) formatSize(size).padLeft(8),
+      ].join('  ').trimRight(),
+    );
+  }
+  if (ids.isEmpty) printSummary(apps, checks);
+
+  var failed = checks.any((check) => check.status == .failed);
+  if (checkOnly) return failed ? 1 : 0;
+  for (final (app, check) in rows) {
     final release = check.release;
-    if (release == null || checkOnly) continue;
+    if (release == null) continue;
     try {
       await installUpdate(app, release);
     } on Exception catch (e) {
@@ -158,12 +192,29 @@ Future<int> updateAll(List<String> ids, {required bool checkOnly}) async {
   return failed ? 1 : 0;
 }
 
+void printSummary(List<App> apps, List<UpdateCheck> checks) {
+  Iterable<String> having(UpdateStatus status) => [
+    for (final (index, app) in apps.indexed)
+      if (checks[index].status == status) app.id,
+  ];
+  final current = having(.current);
+  if (current.isNotEmpty) print('${current.length} up to date');
+  for (final (label, ids) in [
+    ('Skipped after a rollback', having(.skipped)),
+    ('Pinned', having(.pinned)),
+    ('No update source', having(.noSource)),
+  ]) {
+    if (ids.isNotEmpty) print('$label: ${ids.join(', ')}');
+  }
+}
+
+int longest(Iterable<String> texts) =>
+    texts.fold(0, (width, text) => max(width, text.length));
+
 void printList(List<App> apps, {required bool json}) {
   if (json) return print(jsonEncode(apps));
   if (apps.isEmpty) return print('No apps installed');
-  final width = apps
-      .map((app) => app.id.length)
-      .reduce((a, b) => a > b ? a : b);
+  final width = longest(apps.map((app) => app.id));
   for (final app in apps) {
     final pinned = app.pinned ? '  (pinned)' : '';
     print('${app.id.padRight(width)}  ${app.current.version}$pinned');
@@ -176,7 +227,7 @@ void printInfo(App app, {required bool json}) {
 Name:      ${app.name}
 Version:   ${app.current.version}${app.pinned ? ' (pinned)' : ''}
 Previous:  ${app.previous?.version ?? 'none'}
-Source:    ${app.updateInfo ?? 'none'}
+Source:    ${app.source}
 Size:      ${formatSize(app.size)}
 Updated:   ${app.updatedAt.toString().split('.').first}
 File:      ${app.file.path}''');

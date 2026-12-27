@@ -22,6 +22,9 @@ class Release {
   final String? digest;
   final int? size;
   final String assetName;
+
+  /// Whether newer releases were passed over because they have no AppImage.
+  bool isLookedBack = false;
 }
 
 final _client = HttpClient()
@@ -34,6 +37,11 @@ final _arch = Abi.current() == Abi.linuxArm64 ? 'arm64' : 'x64';
 
 final _versionPattern = RegExp(
   r'\d+(?:\.\d+)+(?:[-.]?(?:alpha|beta|rc|pre)[.-]?\d*|-\d{1,2}(?!\w))?',
+  caseSensitive: false,
+);
+
+final _preRelease = RegExp(
+  'alpha|beta|rc|pre|nightly|canary',
   caseSensitive: false,
 );
 
@@ -72,7 +80,7 @@ Future<(Release, String? updateInfo)> resolveTarget(
   final isAppImage = link.assetName.toLowerCase().endsWith('.appimage');
   if (!isAppImage && (type.startsWith('text/') || type.endsWith('json'))) {
     final release = await _resolvePage(uri, asset ?? '*');
-    return (release, 'page|$target|${asset ?? _patternFor(release)}');
+    return (release, 'page|$target|${asset ?? _patternFor(release.assetName)}');
   }
   final fixed = findVersion(uri.path) != null;
   return (link, fixed ? null : 'link|$target');
@@ -96,14 +104,15 @@ Future<(Release, String updateInfo)?> _resolveGitHubTarget(
     final String track;
     if (!tag.contains(RegExp(r'\d'))) {
       track = tag; // A rolling tag such as "continuous".
-    } else if (tag.contains(
-      RegExp('alpha|beta|rc|pre', caseSensitive: false),
-    )) {
+    } else if (tag.contains(_preRelease)) {
       track = 'latest-all';
     } else {
       track = await _defaultTrack(owner, repo);
     }
-    return (release, _gitHubInfo(owner, repo, track, _patternFor(release)));
+    return (
+      release,
+      _gitHubInfo(owner, repo, track, _patternFor(release.assetName)),
+    );
   }
 
   final repoMatch = RegExp(
@@ -115,17 +124,33 @@ Future<(Release, String updateInfo)?> _resolveGitHubTarget(
   final release = await _resolveGitHub(owner, repo, track, asset ?? '*');
   return (
     release,
-    _gitHubInfo(owner, repo, track, asset ?? _patternFor(release)),
+    _gitHubInfo(owner, repo, track, asset ?? _patternFor(release.assetName)),
   );
 }
 
 String _gitHubInfo(String owner, String repo, String track, String pattern) =>
     'gh-releases-zsync|$owner|$repo|$track|$pattern';
 
-/// Turns `App-1.2.3.AppImage` into `App-*.AppImage`.
-String _patternFor(Release release) => release.assetName
+/// Turns `App-1.2.3.AppImage` into `App-*.AppImage`. Dates, build numbers and
+/// commit hashes change with every release too.
+String _patternFor(String assetName) => assetName
+    .replaceAll(
+      RegExp(r'(?<![a-z\d])(?=[a-f]*\d)(?=\d*[a-f])[a-f\d]{7,40}(?![a-z\d])'),
+      '*',
+    )
+    .replaceAll(RegExp(r'\d{4}-\d{2}-\d{2}'), '*')
     .replaceAll(_versionPattern, '*')
-    .replaceAll(RegExp(r'\d{6,}'), '*');
+    .replaceAll(RegExp(r'\d{6,}|(?<=[-_.]v)(?<!64[-_.]v)\d+'), '*');
+
+/// What is left of a file name when a project changes only how it writes the
+/// version, CPU or separators, such as `App_v1.AppImage` to `app-x64.AppImage`.
+String _bareName(String assetName) => _patternFor(assetName)
+    .toLowerCase()
+    .replaceAll(
+      RegExp(r'\.appimage$|v?\*|x86[_-]64|amd64|x64|aarch64|arm64|linux'),
+      '',
+    )
+    .replaceAll(RegExp('[^a-z0-9]'), '');
 
 /// Follows stable releases, or all of them if the project has no stable one.
 Future<String> _defaultTrack(String owner, String repo) async =>
@@ -145,12 +170,40 @@ Future<Release> _resolveGitHub(
     'latest-all' || 'latest-pre' => await _newestTag(owner, repo),
     _ => track,
   };
-  final assets = tag == null ? null : await _gitHubAssets(owner, repo, tag);
+  var assets = tag == null ? null : await _gitHubAssets(owner, repo, tag);
+  var lookedBack = false;
+  if (assets != null &&
+      track.startsWith('latest') &&
+      !assets.any(_isAppImage)) {
+    // Some releases are only for other systems, so look a little further back.
+    var older = (await _feedTags(
+      owner,
+      repo,
+    )).skipWhile((other) => other != tag).skip(1);
+    if (track == 'latest') {
+      // The feed does not mark test builds, so trust only plain versions.
+      older =
+          older
+              .where(RegExp(r'^\D*\d+(\.\d+)*(-\d+)?$').hasMatch)
+              .where((other) => !other.contains(_preRelease))
+              .toList()
+            ..sort((a, b) => compareVersions(b, a));
+    }
+    for (final other in older.take(5)) {
+      final found = await _gitHubAssets(owner, repo, other);
+      if (found != null && found.any(_isAppImage)) {
+        assets = found;
+        lookedBack = true;
+        break;
+      }
+    }
+  }
   if (assets == null) {
     final wanted = track.startsWith('latest') ? '' : '"$track" ';
     throw KuriException('no ${wanted}release found for $owner/$repo');
   }
-  return _pickAsset(assets, assetPattern.replaceFirst(RegExp(r'\.zsync$'), ''));
+  return _pickAsset(assets, assetPattern.replaceFirst(RegExp(r'\.zsync$'), ''))
+    ..isLookedBack = lookedBack;
 }
 
 /// Finds the latest build of Kuri itself.
@@ -177,7 +230,6 @@ Future<List<Release>?> _gitHubAssets(
     '$owner/$repo/releases/expanded_assets/${Uri.encodeComponent(tag)}',
   );
   if (page == null) return null;
-  final version = findVersion(tag) ?? tag;
   final assets = <Release>[];
   for (final row in page.split('<li').skip(1)) {
     final path = RegExp('href="(/[^"]+/releases/download/[^"]+)"')
@@ -186,14 +238,15 @@ Future<List<Release>?> _gitHubAssets(
     final url = Uri.parse('https://github.com$path');
     final digest = RegExp('sha256:[0-9a-f]{64}').stringMatch(row);
     final date = RegExp('datetime="([^"]+)"').firstMatch(row)?[1];
+    final name = url.pathSegments.last;
     assets.add(
       Release(
         id: digest ?? '$url $date',
         url: url,
-        version: version,
+        version: findVersion(tag) ?? findVersion(name) ?? tag,
         digest: digest,
         size: _parseSize(row),
-        assetName: url.pathSegments.last,
+        assetName: name,
       ),
     );
   }
@@ -211,7 +264,7 @@ Future<String?> _latestStableTag(String owner, String repo) async {
     await response.drain<void>();
     final location = response.headers.value('location');
     if (response.statusCode >= 400 && response.statusCode != 404) {
-      throw KuriException('GitHub returned HTTP ${response.statusCode}');
+      _failGitHub(response.statusCode);
     }
     if (location == null) return null;
     final tag = _tagIn(location);
@@ -222,7 +275,15 @@ Future<String?> _latestStableTag(String owner, String repo) async {
 }
 
 Future<String?> _newestTag(String owner, String repo) async =>
-    _tagIn(await _gitHubPage('$owner/$repo/releases.atom') ?? '');
+    (await _feedTags(owner, repo)).firstOrNull;
+
+/// Lists the tags of recent releases, newest first.
+Future<Iterable<String>> _feedTags(String owner, String repo) async {
+  final feed = await _gitHubPage('$owner/$repo/releases.atom') ?? '';
+  return RegExp('<link rel="alternate"[^>]*/releases/tag/([^"]+)"')
+      .allMatches(feed)
+      .map((match) => Uri.decodeComponent(match[1]!));
+}
 
 /// Reads a rounded size such as `58.9 MB` from a release page.
 int? _parseSize(String row) {
@@ -237,12 +298,21 @@ String? _tagIn(String text) {
   return tag == null ? null : Uri.decodeComponent(tag);
 }
 
+Never _failGitHub(int status) => throw KuriException(
+  status == 429
+      ? 'GitHub is limiting requests; try again in a few minutes'
+      : 'GitHub returned HTTP $status',
+);
+
+bool _isAppImage(Release asset) =>
+    asset.assetName.toLowerCase().endsWith('.appimage');
+
 /// Returns the page, or null when it does not exist.
 Future<String?> _gitHubPage(String path) async {
-  final response = await _get(Uri.parse('https://github.com/$path'));
+  final response = await httpGet(Uri.parse('https://github.com/$path'));
   if (response.statusCode == 404) return null;
   if (response.statusCode != 200) {
-    throw KuriException('GitHub returned HTTP ${response.statusCode}');
+    _failGitHub(response.statusCode);
   }
   return utf8.decodeStream(response);
 }
@@ -252,16 +322,36 @@ Release _pickAsset(List<Release> assets, String pattern) {
     '^${pattern.split('*').map(RegExp.escape).join('.*')}\$',
     caseSensitive: false,
   );
-  final images = assets.where(
-    (a) => a.assetName.toLowerCase().endsWith('.appimage'),
-  );
-  final matches = images.where((a) => glob.hasMatch(a.assetName));
-  final exact = matches.where((a) => _archOf(a.assetName) == _arch).toList();
-  final candidates = exact.isNotEmpty
-      ? exact
-      : matches.where((a) => _archOf(a.assetName) == null).toList();
+  final images = assets.where(_isAppImage);
+  List<Release> forThisCpu(Iterable<Release> found) {
+    final exact = found.where((a) => _archOf(a.assetName) == _arch).toList();
+    return exact.isNotEmpty
+        ? exact
+        : found.where((a) => _archOf(a.assetName) == null).toList();
+  }
 
-  if (candidates.length == 1) return candidates.single;
+  final matches = images.where((a) => glob.hasMatch(a.assetName));
+  // Some projects upload their packaging tools by accident.
+  final own = matches.where(
+    (a) => !a.assetName.startsWith(RegExp('linuxdeploy|appimagetool')),
+  );
+  var candidates = forThisCpu(own.isEmpty ? matches : own);
+  if (candidates.isEmpty) {
+    final name = _bareName(pattern);
+    candidates = forThisCpu(
+      images.where((a) => _bareName(a.assetName) == name),
+    );
+    // A file that names no CPU is nearly always for x64.
+    if (_arch != 'x64') {
+      candidates.removeWhere((a) => _archOf(a.assetName) == null);
+    }
+  }
+
+  // Some projects publish the same file under two names.
+  final digests = {for (final asset in candidates) asset.digest};
+  if (candidates.length == 1 || digests.length == 1 && digests.single != null) {
+    return candidates.first;
+  }
   if (images.isEmpty) throw KuriException('the release has no AppImage');
   final names = (candidates.isEmpty ? images : candidates)
       .map((a) => '\n  ${a.assetName}')
@@ -286,16 +376,25 @@ String? _archOf(String name) {
 /// Reads a link that always leads to the latest build.
 Future<Release> _resolveLink(Uri uri) async {
   final response = await _head(uri);
-  final url = response.redirects.fold(
-    uri,
-    (from, redirect) => from.resolveUri(redirect.location),
-  );
+  final hops = [uri];
+  for (final redirect in response.redirects) {
+    hops.add(hops.last.resolveUri(redirect.location));
+  }
+  final url = hops.last;
+  _requireHttps(url);
   final headers = response.headers;
   final tag = headers.value('etag') ?? headers.value('last-modified');
-  final name = url.pathSegments.lastOrNull ?? '';
+  // File servers often use a meaningless name at the end of the redirects.
+  final names = hops.map((hop) => hop.pathSegments.lastOrNull ?? '');
+  final name = names.lastWhere(
+    (name) => name.toLowerCase().endsWith('.appimage'),
+    orElse: () => names.last,
+  );
   return Release(
-    id: '$url ${response.contentLength} $tag',
-    url: url,
+    // The query may hold a signature that changes with every request and
+    // expires, so it is left out here and downloads start from [uri].
+    id: '${'$url'.split('?').first} ${response.contentLength} $tag',
+    url: uri,
     version: findVersion(name),
     size: response.contentLength < 0 ? null : response.contentLength,
     assetName: name,
@@ -304,7 +403,7 @@ Future<Release> _resolveLink(Uri uri) async {
 
 /// Finds the newest AppImage linked from a download page or JSON release list.
 Future<Release> _resolvePage(Uri uri, String assetPattern) async {
-  final response = await _get(uri);
+  final response = await httpGet(uri);
   if (response.statusCode != 200) {
     throw KuriException('$uri returned HTTP ${response.statusCode}');
   }
@@ -350,7 +449,7 @@ Future<Release> _resolvePage(Uri uri, String assetPattern) async {
   final newest = assets.values.fold<String?>(
     null,
     (best, asset) =>
-        _compareVersions(asset.version, best) > 0 ? asset.version : best,
+        compareVersions(asset.version, best) > 0 ? asset.version : best,
   );
   final asset = _pickAsset(
     assets.values.where((asset) => asset.version == newest).toList(),
@@ -368,7 +467,7 @@ Future<Release> _resolvePage(Uri uri, String assetPattern) async {
   );
 }
 
-int _compareVersions(String? a, String? b) {
+int compareVersions(String? a, String? b) {
   List<int> numbers(String? version) => [
     for (final match in RegExp(r'\d+').allMatches(version ?? ''))
       int.parse(match[0]!),
@@ -382,7 +481,7 @@ int _compareVersions(String? a, String? b) {
 
 /// Reads the text header of a .zsync file, which describes the full build.
 Future<Release> _resolveZsync(Uri uri) async {
-  final response = await _get(uri);
+  final response = await httpGet(uri);
   if (response.statusCode != 200) {
     throw KuriException('$uri returned HTTP ${response.statusCode}');
   }
@@ -412,40 +511,13 @@ Future<Release> _resolveZsync(Uri uri) async {
   );
 }
 
-Future<void> download(Release release, File destination) async {
-  final response = await _get(release.url);
-  if (response.statusCode != 200) {
-    throw KuriException('${release.url} returned HTTP ${response.statusCode}');
-  }
-  final total = response.contentLength;
-  var received = 0, shown = -1;
-  await response
-      .map((chunk) {
-        received += chunk.length;
-        final percent = total > 0 ? received * 100 ~/ total : 0;
-        if (percent != shown) {
-          showProgress(percent);
-          shown = percent;
-        }
-        return chunk;
-      })
-      .pipe(destination.openWrite());
-  showProgress(null);
-
-  final expected = release.digest;
-  if (expected != null &&
-      await digestOf(destination, expected.split(':').first) != expected) {
-    throw KuriException('checksum mismatch for ${release.url}');
-  }
-}
-
 Future<HttpClientResponse> _head(Uri uri) async {
   _requireHttps(uri);
   var response = await (await _client.headUrl(uri)).close();
   await response.drain<void>();
   if (response.statusCode != 200) {
     // Some servers reject HEAD, so ask normally and skip the body.
-    response = await _get(uri);
+    response = await httpGet(uri);
     await response.listen(null).cancel();
   }
   if (response.statusCode != 200) {
@@ -458,8 +530,14 @@ void _requireHttps(Uri uri) {
   if (uri.scheme != 'https') throw KuriException('refusing non-HTTPS URL $uri');
 }
 
-Future<HttpClientResponse> _get(Uri uri) async {
+/// With [from], asks for only the part of the file after that many bytes.
+Future<HttpClientResponse> httpGet(Uri uri, {int from = 0}) async {
   _requireHttps(uri);
   final request = await _client.getUrl(uri);
+  if (from > 0) {
+    request.headers
+      ..set('range', 'bytes=$from-')
+      ..set('accept-encoding', 'identity');
+  }
   return request.close();
 }

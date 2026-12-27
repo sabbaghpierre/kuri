@@ -7,71 +7,73 @@ import 'app.dart';
 import 'appimage.dart';
 import 'common.dart';
 import 'desktop.dart';
+import 'download.dart';
 import 'releases.dart';
 
-Future<void> add(String target, {String? name, String? asset}) => withStaging((
-  dir,
-) async {
-  final staged = File(p.join(dir.path, 'app.AppImage'));
-  final local = File(target);
-  Release? release;
-  String? updateInfo;
-  if (local.existsSync()) {
-    await local.copy(staged.path);
-  } else {
-    (release, updateInfo) = await resolveTarget(target, asset: asset);
-    await download(release, staged);
-  }
+Future<void> add(String target, {String? name, String? asset}) =>
+    withStaging((dir) async {
+      final staged = File(p.join(dir.path, 'app.AppImage'));
+      final local = File(target);
+      Release? release;
+      String? updateInfo;
+      if (local.existsSync()) {
+        await local.copy(staged.path);
+      } else {
+        (release, updateInfo) = await resolveTarget(target, asset: asset);
+        await download(release, staged);
+      }
 
-  final image = AppImage.open(staged);
-  final fileName = release?.url.pathSegments.lastOrNull ?? p.basename(target);
-  final entry = await DesktopEntry.read(
-    image,
-    dir,
-    fallbackName: p.basenameWithoutExtension(fileName),
-  );
-  final displayName = entry.name ?? fileName;
-  final id = _slug(name ?? displayName);
-  if (App.all().any((app) => app.id == id)) {
-    throw KuriException(
-      '"$id" is already installed; update it, or pass --name',
-    );
-  }
+      final image = AppImage.open(staged);
+      final fileName = release?.assetName ?? p.basename(target);
+      final entry = await DesktopEntry.read(
+        image,
+        dir,
+        fallbackName: p.basenameWithoutExtension(fileName),
+      );
+      final displayName = entry.name ?? fileName;
+      // The file name helps when the app name is in another alphabet.
+      final id = [name ?? displayName, p.basenameWithoutExtension(fileName)]
+          .map(_slug)
+          .firstWhere(
+            (slug) => slug.isNotEmpty,
+            orElse: () => throw KuriException('choose a name with --name'),
+          );
+      if (App.all().any((app) => app.id == id)) {
+        throw KuriException(
+          '"$id" is already installed; update it, or pass --name',
+        );
+      }
 
-  final app = App(
-    id: id,
-    name: displayName,
-    updateInfo: updateInfo ?? image.updateInfo,
-    updatedAt: DateTime.now(),
-    current: Build(
-      version:
-          release?.version ??
-          entry.version ??
-          findVersion(fileName) ??
-          'unknown',
-      releaseId: release?.id,
-      digest: release?.digest,
-      signingKey: image.signingKey,
-    ),
-  );
-  app.dir.createSync(recursive: true);
-  staged.renameSync(app.file.path);
-  app.save();
-  await entry.install(app);
-  print('Installed ${app.name} ${app.current.version} as "$id"');
-  if (app.updateInfo == null) {
-    print('To get updates, run: kuri source $id <owner/repo | URL>');
-  }
-});
+      final app = App(
+        id: id,
+        name: displayName,
+        updateInfo: updateInfo ?? image.updateInfo,
+        updatedAt: DateTime.now(),
+        current: Build(
+          version:
+              release?.version ??
+              entry.version ??
+              findVersion(fileName) ??
+              'unknown',
+          releaseId: release?.id,
+          digest: release?.digest,
+          signingKey: image.signingKey,
+        ),
+      );
+      app.dir.createSync(recursive: true);
+      staged.renameSync(app.file.path);
+      app.save();
+      await entry.install(app);
+      print('Installed ${app.name} ${app.current.version} as "$id"');
+      if (app.updateInfo == null) {
+        print('To get updates, run: kuri source $id <owner/repo | URL>');
+      }
+    });
 
-String _slug(String text) {
-  final slug = text
-      .toLowerCase()
-      .replaceAll(RegExp('[^a-z0-9]+'), '-')
-      .replaceAll(RegExp(r'^-|-$'), '');
-  if (slug.isEmpty) throw KuriException('choose a name with --name');
-  return slug;
-}
+String _slug(String text) => text
+    .toLowerCase()
+    .replaceAll(RegExp('[^a-z0-9]+'), '-')
+    .replaceAll(RegExp(r'^-|-$'), '');
 
 Future<void> adopt(List<String> dirs) async {
   final searched = dirs.isNotEmpty
@@ -123,36 +125,39 @@ Future<void> setSource(App app, String target, {String? asset}) async {
   print('${app.id}: updates now come from $target');
 }
 
-typedef UpdateCheck = ({Release? release, String message, bool failed});
+enum UpdateStatus { available, current, skipped, pinned, noSource, failed }
+
+typedef UpdateCheck = ({UpdateStatus status, String message, Release? release});
 
 /// Looks for a newer build. Never throws, so many checks can run at once.
 Future<UpdateCheck> checkForUpdate(App app) async {
-  UpdateCheck skip(String message) =>
-      (release: null, message: message, failed: false);
+  UpdateCheck result(UpdateStatus status, String message, [Release? release]) =>
+      (status: status, message: message, release: release);
 
   final updateInfo = app.updateInfo;
   if (updateInfo == null) {
-    return skip('no update source; set one with kuri source');
+    return result(.noSource, 'no update source; set one with kuri source');
   }
-  if (app.pinned) return skip('pinned at ${app.current.version}');
+  if (app.pinned) return result(.pinned, 'pinned at ${app.current.version}');
   try {
     final release = await resolve(updateInfo).timeout(
       const Duration(seconds: 30),
       onTimeout: () => throw KuriException('the server did not answer'),
     );
-    if (await app.isCurrent(release)) {
-      return skip('up to date (${formatSize(app.size)})');
+    final isCurrent = await app.isCurrent(release);
+    final version = app.current.version;
+    if (isCurrent ||
+        release.isLookedBack && compareVersions(release.version, version) < 0) {
+      return result(.current, 'up to date ($version)');
+    }
+    if (await app.skips(release)) {
+      final skipped = release.version ?? 'the version you left';
+      return result(.skipped, 'skipping $skipped until a newer version is out');
     }
     final next = release.version ?? 'new build';
-    final size = release.size;
-    final download = size == null ? '' : ' (${formatSize(size)})';
-    return (
-      release: release,
-      message: '${app.current.version} → $next$download',
-      failed: false,
-    );
+    return result(.available, '$version → $next', release);
   } catch (e) {
-    return (release: null, message: '$e', failed: true);
+    return result(.failed, '$e');
   }
 }
 
@@ -172,6 +177,7 @@ Future<void> installUpdate(App app, Release release) async {
     if (app.file.existsSync()) {
       app.file.renameSync(app.previousFile.path);
       app.previous = app.current;
+      app.skipsPrevious = false;
     }
     staged.renameSync(app.file.path);
     app.current = Build(
@@ -221,17 +227,22 @@ Future<void> rollback(App app) async {
     throw KuriException('${app.id} has no previous version');
   }
   final swap = '${app.file.path}.swap';
-  if (app.file.existsSync()) app.file.renameSync(swap);
+  if (app.file.existsSync()) {
+    app.noticeOwnUpdate();
+    app.file.renameSync(swap);
+  }
   app.previousFile.renameSync(app.file.path);
   if (exists(swap)) File(swap).renameSync(app.previousFile.path);
   app.previous = app.current;
   app.current = previous;
-  app.pinned = true;
+  app.skipsPrevious = !app.skipsPrevious;
   app.updatedAt = DateTime.now();
   app.save();
   await integrate(app);
-  print('${app.id}: back to ${previous.version} and pinned');
-  print('Run "kuri unpin ${app.id}" to allow updates again');
+  print('${app.id}: back to ${previous.version}');
+  if (app.skipsPrevious) {
+    print('The version you left is skipped until a newer one is out');
+  }
 }
 
 /// Rebuilds the menu entry, icon and command from the installed AppImage.
@@ -289,9 +300,10 @@ List<String> _dataDirs(App app) {
   ];
 }
 
-/// Prints every problem found and returns how many remain.
-Future<int> doctor({required bool fix}) async {
-  var problems = 0;
+/// Prints every problem found. Returns how many remain, and how many of those
+/// Kuri can repair with [fix].
+Future<({int problems, int repairable})> doctor({required bool fix}) async {
+  var problems = 0, repairable = 0;
   void report(String problem) {
     problems++;
     print('✗ $problem');
@@ -335,7 +347,8 @@ Future<int> doctor({required bool fix}) async {
       await integrate(app);
       print('✓ ${app.id}: rebuilt the ${missing.join(', ')}');
     } else {
-      report('${app.id}: no ${missing.join(', ')}; run kuri doctor --fix');
+      report('${app.id}: no ${missing.join(', ')}');
+      repairable++;
     }
   }
 
@@ -355,7 +368,7 @@ Future<int> doctor({required bool fix}) async {
     }
   }
   if (problems == 0) print('✓ Everything looks good');
-  return problems;
+  return (problems: problems, repairable: repairable);
 }
 
 Future<bool> _hasLibFuse2() async {

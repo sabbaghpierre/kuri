@@ -47,6 +47,18 @@ const _selectedMuted = Color.fromRGB(215, 195, 180);
 const _bold = TextStyle(fontWeight: FontWeight.bold);
 const _mutedText = TextStyle(color: _muted);
 
+/// The height of an app in the list: its icon and an empty line.
+const _rowHeight = 5;
+
+/// Scrolls by whole apps, as image icons cannot be cut off at the edge.
+class _ListScroll extends ScrollController {
+  @override
+  void scrollUp([double lines = 1]) => scrollBy(-1.0 * _rowHeight);
+
+  @override
+  void scrollDown([double lines = 1]) => scrollBy(1.0 * _rowHeight);
+}
+
 /// A running or finished task, shown in place of the app details.
 class _Activity {
   _Activity(this.title);
@@ -79,7 +91,7 @@ class KuriTui extends StatefulComponent {
 }
 
 class _KuriTuiState extends State<KuriTui> {
-  final _scroll = ScrollController();
+  final _scroll = _ListScroll();
   final _checks = <String, UpdateCheck>{};
   final _checking = <String, Future<void>>{};
   var _apps = <App>[];
@@ -231,10 +243,10 @@ class _KuriTuiState extends State<KuriTui> {
 
   Future<void> _updateAll(List<App> apps) async {
     for (final app in apps) {
-      final (:message, :release, failed: _) = _checks[app.id]!;
-      print('${app.name} $message');
+      print('${app.name} ${_describe(_checks[app.id]!)}');
+      final release = _checks[app.id]!.release!;
       try {
-        await installUpdate(_fresh(app), release!);
+        await installUpdate(_fresh(app), release);
       } on Exception catch (e) {
         print('✗ ${app.id}: $e');
       }
@@ -248,8 +260,9 @@ class _KuriTuiState extends State<KuriTui> {
   }
 
   Future<void> _doctor() async {
-    final problems = await doctor(fix: false);
-    if (problems > 0 && await common.confirm('Repair what Kuri can?')) {
+    final (problems: _, :repairable) = await doctor(fix: false);
+    if (repairable > 0 &&
+        await common.confirm('Repair menu entries, icons and commands?')) {
       await Future.wait(_checking.values); // Checks save apps too.
       await doctor(fix: true);
     }
@@ -501,11 +514,14 @@ class _KuriTuiState extends State<KuriTui> {
             ),
           )
         : LayoutBuilder(
-            // Only whole rows: image icons cannot be cut off at the edge.
+            // Only whole rows, for the same reason as in _ListScroll.
             builder: (context, constraints) => Align(
               alignment: Alignment.topCenter,
               child: SizedBox(
-                height: max(1, constraints.maxHeight ~/ 3) * 3,
+                height:
+                    1.0 *
+                    _rowHeight *
+                    max(1, constraints.maxHeight ~/ _rowHeight),
                 child: ListView(
                   controller: _scroll,
                   children: [
@@ -529,21 +545,22 @@ class _KuriTuiState extends State<KuriTui> {
       child: Padding(
         padding: const EdgeInsets.only(bottom: 1),
         child: Container(
-          height: 2,
+          height: _rowHeight - 1,
           color: selected ? _selection : null,
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                selected ? '▌\n▌' : ' \n ',
+                selected ? '▌\n▌\n▌\n▌' : ' ',
                 style: const TextStyle(color: _accent),
               ),
-              AppIcon(app, key: ValueKey(app.id), width: 4),
+              AppIcon(app, key: ValueKey(app.id), width: 8),
               const SizedBox(width: 2),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    const SizedBox(height: 1),
                     Text(
                       app.name,
                       style: selected
@@ -564,7 +581,7 @@ class _KuriTuiState extends State<KuriTui> {
                 ),
               ),
               Text(
-                ' $label ',
+                '\n $label ',
                 style: TextStyle(
                   color: selected && color == _muted ? _selectedMuted : color,
                 ),
@@ -576,25 +593,34 @@ class _KuriTuiState extends State<KuriTui> {
     );
   }
 
+  static String _describe(UpdateCheck check) {
+    final size = check.release?.size;
+    final download = size == null ? '' : ' (${common.formatSize(size)})';
+    return '${check.message}$download';
+  }
+
   (String, Color) _status(App app) {
     final check = _checks[app.id];
     if (check == null) return ('checking…', _muted);
-    if (check.failed) return ('✗ error', _bad);
-    final release = check.release;
-    if (release != null) return ('↑ ${release.version ?? 'new'}', _accent);
-    if (app.pinned) return ('pinned', _muted);
-    if (app.updateInfo == null) return ('no source', _muted);
-    return ('✓', _good);
+    return switch (check.status) {
+      .available => ('↑ ${check.release!.version ?? 'new'}', _accent),
+      .current => ('✓', _good),
+      .skipped => ('skipped', _muted),
+      .pinned => ('pinned', _muted),
+      .noSource => ('no source', _muted),
+      .failed => ('✗ error', _bad),
+    };
   }
 
   Component _details(App app) {
+    final check = _checks[app.id];
     final (label, color) = _status(app);
     final facts = {
       'Version': app.current.version,
       'Previous': app.previous?.version ?? 'none',
       'Size': common.formatSize(app.size),
       'Updated': app.updatedAt.toString().split(' ').first,
-      'Source': _sourceOf(app),
+      'Source': app.source,
       'Command': app.ownsCommand ? app.id : 'none',
     };
     return _panel(
@@ -617,7 +643,9 @@ class _KuriTuiState extends State<KuriTui> {
                     Text(
                       app.updateInfo == null
                           ? 'No update source. Press s to set one.'
-                          : _checks[app.id]?.message ?? label,
+                          : check == null
+                          ? label
+                          : _describe(check),
                       style: TextStyle(color: color),
                     ),
                     const SizedBox(height: 1),
@@ -638,14 +666,6 @@ class _KuriTuiState extends State<KuriTui> {
       ),
     );
   }
-
-  static String _sourceOf(App app) => switch (app.updateInfo?.split('|')) {
-    null => 'none',
-    ['gh-releases-zsync', final owner, final repo, ...] =>
-      'GitHub $owner/$repo',
-    [_, final url, ...] => url,
-    final other => other.join('|'),
-  };
 
   Component _buildActivity(_Activity activity) {
     final progress = activity.progress;
@@ -734,7 +754,8 @@ class _KuriTuiState extends State<KuriTui> {
         {
           'Enter': 'open',
           if (_checks[app.id]?.release != null) 'u': 'update',
-          if (app.previous != null) 'b': 'roll back',
+          if (app.previous != null)
+            'b': app.skipsPrevious ? 'undo rollback' : 'roll back',
           'p': app.pinned ? 'unpin' : 'pin',
           's': 'source',
           'x': 'remove',

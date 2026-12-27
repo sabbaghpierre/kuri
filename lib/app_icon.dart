@@ -1,11 +1,11 @@
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:typed_data';
 
 import 'package:image/image.dart' as img;
 import 'package:nocterm/nocterm.dart' hide App;
 
 import 'app.dart';
+import 'svg.dart';
 
 /// Shows an app's icon, or its first letter when the icon cannot be drawn.
 class AppIcon extends StatelessComponent {
@@ -79,10 +79,10 @@ class _IconImage extends ImageProvider {
   }
 
   static Future<ImageData> _load(String path, int size) async {
-    final bytes = path.endsWith('.svg')
-        ? await _renderSvg(path)
-        : await File(path).readAsBytes();
-    final decoded = img.decodeImage(bytes);
+    final bytes = await File(path).readAsBytes();
+    final decoded = path.endsWith('.svg')
+        ? drawSvg(bytes, 128)
+        : img.decodeImage(bytes);
     if (decoded == null) throw FormatException('unreadable icon', path);
     final resized = img.copyResize(
       decoded.convert(format: img.Format.uint8, numChannels: 4),
@@ -108,16 +108,6 @@ class _IconImage extends ImageProvider {
       width: size,
       height: size,
     );
-  }
-
-  /// Needs librsvg's optional command; without it the letter is shown.
-  static Future<Uint8List> _renderSvg(String path) async {
-    final result = await Process.run('rsvg-convert', [
-      '--width=128',
-      '--height=128',
-      path,
-    ], stdoutEncoding: null);
-    return Uint8List.fromList(result.stdout as List<int>);
   }
 
   @override
