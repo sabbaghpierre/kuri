@@ -334,7 +334,7 @@ Future<({int problems, int repairable})> doctor({required bool fix}) async {
   final apps = App.all();
   if (apps.any((app) => app.icon?.endsWith('.svg') ?? false) && !canDrawSvg()) {
     report(
-      'librsvg is missing, so some icons in Kuri show only a letter: install '
+      'librsvg is missing, so Kuri cannot show some app icons: install '
       'librsvg2-2 (Debian, Ubuntu), librsvg2 (Fedora), librsvg-2-2 (openSUSE) '
       'or librsvg (Arch, Void)',
     );

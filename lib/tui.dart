@@ -50,10 +50,6 @@ const _selectedMuted = Color.fromRGB(215, 195, 180);
 const _bold = TextStyle(fontWeight: FontWeight.bold);
 const _mutedText = TextStyle(color: _muted);
 
-/// The height of an app in the list: its icon and an empty line.
-const _rowHeight = _listIconWidth ~/ 2 + 1;
-const _listIconWidth = 12;
-
 /// A running or finished task, shown in place of the app details.
 class _Activity {
   _Activity(this.title);
@@ -175,6 +171,7 @@ class _KuriTuiState extends State<KuriTui> {
     Future<void> Function() action, {
     List<App> apps = const [],
     bool closeWhenDone = false,
+    bool recheck = true,
   }) async {
     final activity = _Activity(title);
     _refresh(() => _activity = activity);
@@ -195,8 +192,10 @@ class _KuriTuiState extends State<KuriTui> {
     activity
       ..progress = null
       ..done = true;
-    for (final app in apps) {
-      _checks.remove(app.id);
+    if (recheck) {
+      for (final app in apps) {
+        _checks.remove(app.id);
+      }
     }
     _reload();
   }
@@ -272,7 +271,13 @@ class _KuriTuiState extends State<KuriTui> {
       print('${app.name} ${_describe(_checks[app.id]!)}');
       final release = _checks[app.id]!.release!;
       try {
-        await installUpdate(_fresh(app), release);
+        final updated = _fresh(app);
+        await installUpdate(updated, release);
+        _checks[app.id] = (
+          status: .current,
+          message: 'up to date (${updated.current.version})',
+          release: null,
+        );
       } on Exception catch (e) {
         print('✗ ${app.id}: $e');
       }
@@ -403,7 +408,12 @@ class _KuriTuiState extends State<KuriTui> {
         _run('Importing AppImages', () => adopt([]));
       case 'U' when _outdated.isNotEmpty:
         final apps = _outdated;
-        _run('Updating all', () => _updateAll(apps), apps: apps);
+        _run(
+          'Updating all',
+          () => _updateAll(apps),
+          apps: apps,
+          recheck: false,
+        );
       case 'r':
         _checks.clear();
         _reload();
@@ -417,7 +427,12 @@ class _KuriTuiState extends State<KuriTui> {
       case 'enter':
         _run('Opening ${app.name}', () => _open(app));
       case 'u' when _checks[app.id]?.release != null:
-        _run('Updating ${app.name}', () => _updateAll([app]), apps: [app]);
+        _run(
+          'Updating ${app.name}',
+          () => _updateAll([app]),
+          apps: [app],
+          recheck: false,
+        );
       case 'b' when app.previous != null:
         _run(
           'Rolling back ${app.name}',
@@ -563,50 +578,44 @@ class _KuriTuiState extends State<KuriTui> {
       child: Padding(
         padding: const EdgeInsets.only(bottom: 1),
         child: Container(
-          height: _rowHeight - 1,
           color: selected ? _selection : null,
           child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                selected ? List.filled(_rowHeight - 1, '▌').join('\n') : ' ',
+                selected ? '▌ \n▌ ' : '  \n  ',
                 style: const TextStyle(color: _accent),
               ),
-              AppIcon(
-                app,
-                key: ValueKey(app.id),
-                width: _listIconWidth,
-                pixelated: true,
-              ),
-              const SizedBox(width: 2),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const SizedBox(height: 1),
-                    Text(
-                      app.name,
-                      style: selected
-                          ? _bold.copyWith(color: Colors.white)
-                          : _bold,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            app.name,
+                            style: selected
+                                ? _bold.copyWith(color: Colors.white)
+                                : _bold,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        Text(
+                          ' $label ',
+                          style: TextStyle(
+                            color: selected && color == _muted
+                                ? _selectedMuted
+                                : color,
+                          ),
+                        ),
+                      ],
                     ),
                     Text(
                       '${app.current.version} · ${common.formatSize(app.size)}',
                       style: selected
                           ? const TextStyle(color: _selectedMuted)
                           : _mutedText,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    Text(
-                      label,
-                      style: TextStyle(
-                        color: selected && color == _muted
-                            ? _selectedMuted
-                            : color,
-                      ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -642,6 +651,7 @@ class _KuriTuiState extends State<KuriTui> {
   Component _details(App app) {
     final check = _checks[app.id];
     final (label, color) = _status(app);
+    final icon = app.icon;
     final changelogKey = _changelogKey(app);
     final changelog = _changelogs[changelogKey];
     final facts = {
@@ -659,9 +669,9 @@ class _KuriTuiState extends State<KuriTui> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             // Outside the scroll view, as image icons cannot be cut off.
-            if (constraints.maxHeight >= 18) ...[
+            if (showsImages && icon != null && constraints.maxHeight >= 18) ...[
               const SizedBox(height: 1),
-              AppIcon(app, key: ValueKey('${app.id}-large'), width: 16),
+              AppIcon(icon, app.updatedAt, key: ValueKey(app.id)),
               const SizedBox(height: 1),
             ],
             Expanded(

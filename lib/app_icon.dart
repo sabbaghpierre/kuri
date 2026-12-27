@@ -2,13 +2,12 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:image/image.dart' as img;
-import 'package:nocterm/nocterm.dart' hide App;
+import 'package:nocterm/nocterm.dart';
 
-import 'app.dart';
 import 'svg.dart';
 
-/// Whether the terminal can show real images; set by [detectImages].
-bool _showsImages = false;
+/// Whether the terminal can show images; set by [detectImages].
+bool showsImages = false;
 
 /// Asks the terminal whether it supports Kitty's image protocol. Its name says
 /// too little: Zellij, for example, depends on the terminal it runs in.
@@ -35,87 +34,52 @@ void detectImages() {
       if (byte < 0) break;
       answer += String.fromCharCode(byte);
     }
-    _showsImages = answer.contains('_Gi=31;OK');
+    showsImages = answer.contains('_Gi=31;OK');
   } finally {
     stty(settings);
   }
 }
 
-/// Shows an app's icon, or its first letter when the icon cannot be drawn.
+/// Shows an image file, or nothing when it cannot be drawn.
 class AppIcon extends StatelessComponent {
-  const AppIcon(
-    this.app, {
-    super.key,
-    required this.width,
-    this.pixelated = false,
-  });
+  const AppIcon(this.path, this.updatedAt, {super.key});
 
-  /// In terminal cells, which are about twice as tall as they are wide.
-  final int width;
-
-  final App app;
-
-  /// Whether to draw with block characters even if real images are possible.
-  final bool pixelated;
+  final String path;
+  final DateTime updatedAt;
 
   @override
   Component build(BuildContext context) {
-    final height = width ~/ 2;
-    final letter = Container(
-      width: 1.0 * width,
-      height: 1.0 * height,
-      color: const Color.fromRGB(164, 72, 42),
-      child: Center(
-        child: Text(
-          app.id[0].toUpperCase(),
-          style: const TextStyle(
-            color: Colors.white,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-      ),
-    );
-    final icon = app.icon;
-    if (icon == null) return letter;
-    final asBlocks = pixelated || !_showsImages;
-    // Block characters show one pixel per column and two per row.
-    final size = asBlocks ? width : 160;
+    // Terminal cells are about twice as tall as they are wide.
+    const width = 16, height = 8;
     // ignore: experimental_member_use
     return Image(
-      image: _IconImage(icon, app.updatedAt, size, asBlocks: asBlocks),
+      image: _IconImage(path, updatedAt),
       width: width,
       height: height,
-      protocol: asBlocks ? ImageProtocol.unicodeBlocks : ImageProtocol.kitty,
-      // Empty, because old text would show through a transparent image.
-      placeholder: SizedBox(width: 1.0 * width, height: 1.0 * height),
-      errorWidget: letter,
+      protocol: ImageProtocol.kitty,
+      placeholder: const SizedBox(width: 1.0 * width, height: 1.0 * height),
+      errorWidget: const SizedBox(),
     );
   }
 }
 
 class _IconImage extends ImageProvider {
-  const _IconImage(
-    this.path,
-    this.updatedAt,
-    this.size, {
-    required this.asBlocks,
-  });
+  const _IconImage(this.path, this.updatedAt);
 
   final String path;
   final DateTime updatedAt;
-  final int size;
-  final bool asBlocks;
 
   @override
   Future<ImageData> resolve() {
-    final path = this.path, size = this.size, asBlocks = this.asBlocks;
-    return Isolate.run(() => _load(path, size, asBlocks));
+    final path = this.path;
+    return Isolate.run(() => _load(path));
   }
 
-  static Future<ImageData> _load(String path, int size, bool asBlocks) async {
+  static Future<ImageData> _load(String path) async {
+    const size = 160;
     final bytes = await File(path).readAsBytes();
     final decoded = path.endsWith('.svg')
-        ? drawSvg(bytes, 256)
+        ? drawSvg(bytes, size)
         : img.decodeImage(bytes);
     if (decoded == null) throw FormatException('unreadable icon', path);
     final resized = img.copyResize(
@@ -126,12 +90,6 @@ class _IconImage extends ImageProvider {
           ? img.Interpolation.cubic
           : img.Interpolation.average,
     );
-    if (asBlocks) {
-      // Blocks blend with black, so soft edges would get dark fringes.
-      for (final pixel in resized) {
-        pixel.a = pixel.a < 128 ? 0 : 255;
-      }
-    }
     return ImageData(
       pixels: resized.getBytes(order: img.ChannelOrder.rgba),
       width: size,
@@ -141,12 +99,8 @@ class _IconImage extends ImageProvider {
 
   @override
   bool operator ==(Object other) =>
-      other is _IconImage &&
-      other.path == path &&
-      other.updatedAt == updatedAt &&
-      other.size == size &&
-      other.asBlocks == asBlocks;
+      other is _IconImage && other.path == path && other.updatedAt == updatedAt;
 
   @override
-  int get hashCode => Object.hash(path, updatedAt, size, asBlocks);
+  int get hashCode => Object.hash(path, updatedAt);
 }
