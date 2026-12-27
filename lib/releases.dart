@@ -12,7 +12,6 @@ class Release {
     this.version,
     this.digest,
     this.assetName = '',
-    this.prerelease = false,
   });
 
   /// Changes whenever the published file changes.
@@ -21,7 +20,6 @@ class Release {
   final String? version;
   final String? digest;
   final String assetName;
-  final bool prerelease;
 }
 
 final _client = HttpClient()
@@ -60,9 +58,17 @@ Future<(Release, String updateInfo)?> resolveGitHubTarget(
         .map((group) => Uri.decodeComponent(group!))
         .toList();
     final release = await _resolveGitHub(owner, repo, tag, name);
-    // Rolling tags such as "continuous" are followed; versioned ones are not.
-    final rolling = !tag.contains(RegExp(r'\d'));
-    return (release, _gitHubInfo(owner, repo, release, rolling ? tag : null));
+    final String track;
+    if (!tag.contains(RegExp(r'\d'))) {
+      track = tag; // A rolling tag such as "continuous".
+    } else if (tag.contains(
+      RegExp('alpha|beta|rc|pre', caseSensitive: false),
+    )) {
+      track = 'latest-all';
+    } else {
+      track = await _defaultTrack(owner, repo);
+    }
+    return (release, _gitHubInfo(owner, repo, track, _patternFor(release)));
   }
 
   final repoMatch = RegExp(
@@ -70,95 +76,117 @@ Future<(Release, String updateInfo)?> resolveGitHubTarget(
   ).firstMatch(target);
   if (repoMatch == null) return null;
   final owner = repoMatch[1]!, repo = repoMatch[2]!;
-  final hasStable = await _gitHub('$owner/$repo/releases/latest') != null;
-  final release = await _resolveGitHub(
-    owner,
-    repo,
-    hasStable ? 'latest' : 'latest-all',
-    asset ?? '*',
+  final track = await _defaultTrack(owner, repo);
+  final release = await _resolveGitHub(owner, repo, track, asset ?? '*');
+  return (
+    release,
+    _gitHubInfo(owner, repo, track, asset ?? _patternFor(release)),
   );
-  return (release, _gitHubInfo(owner, repo, release, null, asset));
 }
 
-String _gitHubInfo(
-  String owner,
-  String repo,
-  Release release,
-  String? tag, [
-  String? asset,
-]) {
-  final track = tag ?? (release.prerelease ? 'latest-all' : 'latest');
-  final pattern =
-      asset ??
-      release.assetName
-          .replaceAll(_versionPattern, '*')
-          .replaceAll(RegExp(r'\d{6,}'), '*');
-  return 'gh-releases-zsync|$owner|$repo|$track|$pattern';
-}
+String _gitHubInfo(String owner, String repo, String track, String pattern) =>
+    'gh-releases-zsync|$owner|$repo|$track|$pattern';
+
+/// Turns `App-1.2.3.AppImage` into `App-*.AppImage`.
+String _patternFor(Release release) => release.assetName
+    .replaceAll(_versionPattern, '*')
+    .replaceAll(RegExp(r'\d{6,}'), '*');
+
+/// Follows stable releases, or all of them if the project has no stable one.
+Future<String> _defaultTrack(String owner, String repo) async =>
+    await _latestStableTag(owner, repo) == null ? 'latest-all' : 'latest';
+
+// GitHub's API allows only 60 anonymous requests per hour and IP address, so
+// releases are read from the public web pages instead.
 
 Future<Release> _resolveGitHub(
   String owner,
   String repo,
-  String tag,
+  String track,
   String assetPattern,
 ) async {
-  final releases = '$owner/$repo/releases';
-  final Object? release;
-  if (tag == 'latest-pre' || tag == 'latest-all') {
-    final all = await _gitHub(releases) as List? ?? [];
-    release = all
-        .where((r) => tag == 'latest-all' || r['prerelease'] == true)
-        .firstOrNull;
-  } else {
-    release = await _gitHub(
-      tag == 'latest'
-          ? '$releases/latest'
-          : '$releases/tags/${Uri.encodeComponent(tag)}',
+  final tag = switch (track) {
+    'latest' => await _latestStableTag(owner, repo),
+    'latest-all' || 'latest-pre' => await _newestTag(owner, repo),
+    _ => track,
+  };
+  final page = tag == null
+      ? null
+      : await _gitHubPage(
+          '$owner/$repo/releases/expanded_assets/${Uri.encodeComponent(tag)}',
+        );
+  if (tag == null || page == null) {
+    throw KuriException('no "$track" release found for $owner/$repo');
+  }
+
+  final version = findVersion(tag) ?? tag;
+  final assets = <Release>[];
+  for (final row in page.split('<li').skip(1)) {
+    final path = RegExp('href="(/[^"]+/releases/download/[^"]+)"')
+        .firstMatch(row)?[1];
+    if (path == null) continue;
+    final url = Uri.parse('https://github.com$path');
+    final digest = RegExp('sha256:[0-9a-f]{64}').stringMatch(row);
+    final date = RegExp('datetime="([^"]+)"').firstMatch(row)?[1];
+    assets.add(
+      Release(
+        id: digest ?? '$url $date',
+        url: url,
+        version: version,
+        digest: digest,
+        assetName: url.pathSegments.last,
+      ),
     );
   }
-  if (release is! Map) {
-    throw KuriException('no "$tag" release found for $owner/$repo');
-  }
-
-  final asset = _pickAsset(
-    (release['assets'] as List).cast<Map<String, dynamic>>(),
-    assetPattern.replaceFirst(RegExp(r'\.zsync$'), ''),
-  );
-  final tagName = release['tag_name'] as String;
-  final digest = asset['digest'] as String?;
-  return Release(
-    id: digest ?? 'asset:${asset['id']}',
-    url: Uri.parse(asset['browser_download_url'] as String),
-    version: findVersion(tagName) ?? tagName,
-    digest: digest,
-    assetName: asset['name'] as String,
-    prerelease: release['prerelease'] == true,
-  );
+  return _pickAsset(assets, assetPattern.replaceFirst(RegExp(r'\.zsync$'), ''));
 }
 
-Map<String, dynamic> _pickAsset(
-  List<Map<String, dynamic>> assets,
-  String pattern,
-) {
+Future<String?> _latestStableTag(String owner, String repo) async {
+  final response = await _get(
+    Uri.parse('https://github.com/$owner/$repo/releases/latest'),
+  );
+  await response.drain<void>();
+  // Redirects to the release, or to the release list when there is no stable.
+  return _tagIn(response.redirects.lastOrNull?.location.toString() ?? '');
+}
+
+Future<String?> _newestTag(String owner, String repo) async =>
+    _tagIn(await _gitHubPage('$owner/$repo/releases.atom') ?? '');
+
+String? _tagIn(String text) {
+  final tag = RegExp('/releases/tag/([^"?#]+)').firstMatch(text)?[1];
+  return tag == null ? null : Uri.decodeComponent(tag);
+}
+
+/// Returns the page, or null when it does not exist.
+Future<String?> _gitHubPage(String path) async {
+  final response = await _get(Uri.parse('https://github.com/$path'));
+  if (response.statusCode == 404) return null;
+  if (response.statusCode != 200) {
+    throw KuriException('GitHub returned HTTP ${response.statusCode}');
+  }
+  return utf8.decodeStream(response);
+}
+
+Release _pickAsset(List<Release> assets, String pattern) {
   final glob = RegExp(
     '^${pattern.split('*').map(RegExp.escape).join('.*')}\$',
     caseSensitive: false,
   );
-  String nameOf(Map<String, dynamic> asset) => asset['name'] as String;
   final images = assets.where(
-    (a) => nameOf(a).toLowerCase().endsWith('.appimage'),
+    (a) => a.assetName.toLowerCase().endsWith('.appimage'),
   );
-  final matches = images.where((a) => glob.hasMatch(nameOf(a)));
+  final matches = images.where((a) => glob.hasMatch(a.assetName));
   final arch = Abi.current() == Abi.linuxArm64 ? 'arm64' : 'x64';
-  final exact = matches.where((a) => _archOf(nameOf(a)) == arch).toList();
+  final exact = matches.where((a) => _archOf(a.assetName) == arch).toList();
   final candidates = exact.isNotEmpty
       ? exact
-      : matches.where((a) => _archOf(nameOf(a)) == null).toList();
+      : matches.where((a) => _archOf(a.assetName) == null).toList();
 
   if (candidates.length == 1) return candidates.single;
   if (images.isEmpty) throw KuriException('the release has no AppImage');
   final names = (candidates.isEmpty ? images : candidates)
-      .map((a) => '\n  ${nameOf(a)}')
+      .map((a) => '\n  ${a.assetName}')
       .join();
   throw KuriException(
     candidates.isEmpty
@@ -235,29 +263,8 @@ Future<void> download(Release release, File destination) async {
   }
 }
 
-/// Returns the decoded response, or null when GitHub answers 404.
-Future<Object?> _gitHub(String path) async {
-  final token = Platform.environment['GITHUB_TOKEN'];
-  final response = await _get(Uri.parse('https://api.github.com/repos/$path'), {
-    if (token != null) 'authorization': 'Bearer $token',
-  });
-  final body = await utf8.decodeStream(response);
-  if (response.statusCode == 200) return jsonDecode(body);
-  if (response.statusCode == 404) return null;
-  if (response.headers.value('x-ratelimit-remaining') == '0') {
-    throw KuriException(
-      'GitHub rate limit reached; try again later or set GITHUB_TOKEN',
-    );
-  }
-  throw KuriException('GitHub returned HTTP ${response.statusCode}');
-}
-
-Future<HttpClientResponse> _get(
-  Uri uri, [
-  Map<String, String> headers = const {},
-]) async {
+Future<HttpClientResponse> _get(Uri uri) async {
   if (uri.scheme != 'https') throw KuriException('refusing non-HTTPS URL $uri');
   final request = await _client.getUrl(uri);
-  headers.forEach(request.headers.set);
   return request.close();
 }

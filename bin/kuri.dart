@@ -19,6 +19,8 @@ kuri: install, update, roll back and cleanly remove AppImages
   kuri list [--json]                   Show installed apps
   kuri info <app> [--json]             Show details about an app
   kuri update [app...] [--check]       Update apps, or only check for updates
+  kuri source <app> <owner/repo | URL> Choose where an app gets its updates
+      --asset <pattern>                Choose a GitHub file
   kuri rollback <app>                  Return to the previous version and pin it
   kuri pin <app>                       Stop updating an app
   kuri unpin <app>                     Allow updates again
@@ -38,6 +40,7 @@ ArgParser buildParser() {
   parser.addCommand('list').addFlag('json', negatable: false);
   parser.addCommand('info').addFlag('json', negatable: false);
   parser.addCommand('update').addFlag('check', negatable: false);
+  parser.addCommand('source').addOption('asset');
   parser.addCommand('rollback');
   parser.addCommand('pin');
   parser.addCommand('unpin');
@@ -97,6 +100,13 @@ Future<int> run(ArgResults args) async {
       printInfo(App.find(target()), json: command.flag('json'));
     case 'update':
       return updateAll(command.rest, checkOnly: command.flag('check'));
+    case 'source':
+      final [id, source] = command.rest.length == 2
+          ? command.rest
+          : throw FormatException(
+              'source needs an app and a GitHub project or URL',
+            );
+      await setSource(App.find(id), source, asset: command.option('asset'));
     case 'rollback':
       await rollback(App.find(target()));
     case 'pin' || 'unpin':

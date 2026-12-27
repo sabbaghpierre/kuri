@@ -20,6 +20,7 @@ kuri adopt                      # import AppImages you already have
 kuri list                       # installed apps
 kuri info localsend             # version, source, size and location
 kuri update                     # update everything; --check only looks
+kuri source localsend localsend/localsend   # set where updates come from
 kuri rollback localsend         # return to the previous version and pin it
 kuri pin localsend              # stop updates; unpin allows them again
 kuri remove localsend           # --purge also offers to delete its data
@@ -30,11 +31,10 @@ Each app gets a menu entry, an icon and a terminal command.
 
 ## Good to know
 
-- Updates work for apps from GitHub, or with update information embedded in the AppImage.
+- Updates work for apps from GitHub, or with update information embedded in the AppImage. For others, such as a file you downloaded yourself, set a GitHub project, GitHub download link or `.zsync` URL with `kuri source`.
 - Published checksums are verified. Embedded signatures are not, but Kuri asks before updating if the signing key changes.
 - Kuri runs an AppImage's built-in extractor to read its icon and menu entry, so only add files you trust.
 - Old "type 1" AppImages are not supported.
-- Set `GITHUB_TOKEN` if you reach GitHub's rate limit.
 
 ## Uninstall
 

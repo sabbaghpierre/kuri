@@ -51,7 +51,7 @@ class App {
 
   final String id;
   final String name;
-  final String? updateInfo;
+  String? updateInfo;
   Build current;
   Build? previous;
   DateTime updatedAt;

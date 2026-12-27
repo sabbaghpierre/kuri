@@ -66,7 +66,7 @@ Future<void> add(String target, {String? name, String? asset}) =>
       await entry.install(app);
       print('Installed ${app.name} ${app.current.version} as "$id"');
       if (app.updateInfo == null) {
-        print('It has no update source, so kuri cannot update it');
+        print('To get updates, run: kuri source $id <owner/repo | URL>');
       }
     });
 
@@ -109,9 +109,37 @@ Future<void> adopt(List<String> dirs) async {
   }
 }
 
+/// Chooses where [app] gets its updates from.
+Future<void> setSource(App app, String target, {String? asset}) async {
+  final Release release;
+  final String updateInfo;
+  if (target.endsWith('.zsync')) {
+    updateInfo = 'zsync|$target';
+    release = await resolve(updateInfo);
+  } else {
+    (release, updateInfo) =
+        await resolveGitHubTarget(target, asset: asset) ??
+        (throw KuriException(
+          '"$target" is not a GitHub project, GitHub download or .zsync URL',
+        ));
+  }
+  if (await app.isCurrent(release)) {
+    app.current = Build(
+      version: release.version ?? app.current.version,
+      releaseId: release.id,
+      signingKey: app.current.signingKey,
+    );
+  }
+  app.updateInfo = updateInfo;
+  app.save();
+  print('${app.id}: updates now come from $target');
+}
+
 Future<void> update(App app, {required bool checkOnly}) async {
   final updateInfo = app.updateInfo;
-  if (updateInfo == null) return print('${app.id}: no update source');
+  if (updateInfo == null) {
+    return print('${app.id}: no update source; set one with kuri source');
+  }
   if (app.pinned) return print('${app.id}: pinned at ${app.current.version}');
 
   final release = await resolve(updateInfo);
