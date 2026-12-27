@@ -6,12 +6,14 @@ import 'package:kuri/actions.dart';
 import 'package:kuri/app.dart';
 import 'package:kuri/common.dart';
 import 'package:kuri/releases.dart';
+import 'package:kuri/tui.dart';
 
 const version = String.fromEnvironment('APP_VERSION', defaultValue: 'dev');
 
 const usage = '''
 kuri: install, update, roll back and cleanly remove AppImages
 
+  kuri                                 Open the app browser
   kuri add <file | URL | owner/repo>   Install an AppImage
       --name <name>                    Choose its id and command name
       --asset <pattern>                Choose a GitHub file, e.g. "*-full.AppImage"
@@ -26,6 +28,7 @@ kuri: install, update, roll back and cleanly remove AppImages
   kuri unpin <app>                     Allow updates again
   kuri remove <app> [--purge]          Remove an app; --purge also offers its data
   kuri doctor [--fix]                  Find problems and repair integration
+  kuri self-update [--check]           Update Kuri itself
 
   kuri --version | --help''';
 
@@ -40,6 +43,7 @@ ArgParser buildParser() {
   parser.addCommand('list').addFlag('json', negatable: false);
   parser.addCommand('info').addFlag('json', negatable: false);
   parser.addCommand('update').addFlag('check', negatable: false);
+  parser.addCommand('self-update').addFlag('check', negatable: false);
   parser.addCommand('source').addOption('asset');
   parser.addCommand('rollback');
   parser.addCommand('pin');
@@ -76,7 +80,14 @@ Future<int> run(ArgResults args) async {
     if (args.rest.isNotEmpty) {
       throw FormatException('unknown command "${args.rest.first}"');
     }
-    print(usage);
+    if (args.flag('help') ||
+        !Platform.isLinux ||
+        !stdin.hasTerminal ||
+        !stdout.hasTerminal) {
+      print(usage);
+    } else {
+      await runTui(version);
+    }
     return 0;
   }
   if (!Platform.isLinux) throw KuriException('kuri only runs on Linux');
@@ -100,6 +111,8 @@ Future<int> run(ArgResults args) async {
       printInfo(App.find(target()), json: command.flag('json'));
     case 'update':
       return updateAll(command.rest, checkOnly: command.flag('check'));
+    case 'self-update':
+      await selfUpdate(version, checkOnly: command.flag('check'));
     case 'source':
       final [id, source] = command.rest.length == 2
           ? command.rest

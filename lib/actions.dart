@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
+import 'package:pub_semver/pub_semver.dart';
 
 import 'app.dart';
 import 'appimage.dart';
@@ -92,7 +93,7 @@ Future<void> adopt(List<String> dirs) async {
   ];
   if (found.isEmpty) print('No AppImages found');
   for (final file in found) {
-    if (!confirm('Adopt ${file.path}?')) continue;
+    if (!await confirm('Adopt ${file.path}?')) continue;
     try {
       await add(file.path);
       print('The original is still at ${file.path}');
@@ -135,7 +136,10 @@ Future<UpdateCheck> checkForUpdate(App app) async {
   }
   if (app.pinned) return skip('pinned at ${app.current.version}');
   try {
-    final release = await resolve(updateInfo);
+    final release = await resolve(updateInfo).timeout(
+      const Duration(seconds: 30),
+      onTimeout: () => throw KuriException('the server did not answer'),
+    );
     if (await app.isCurrent(release)) {
       return skip('up to date (${formatSize(app.size)})');
     }
@@ -147,7 +151,7 @@ Future<UpdateCheck> checkForUpdate(App app) async {
       message: '${app.current.version} → $next$download',
       failed: false,
     );
-  } on Exception catch (e) {
+  } catch (e) {
     return (release: null, message: '$e', failed: true);
   }
 }
@@ -160,7 +164,7 @@ Future<void> installUpdate(App app, Release release) async {
     final oldKey = app.current.signingKey;
     if (oldKey != null &&
         image.signingKey != oldKey &&
-        !confirm('${app.id}: the signing key changed. Update anyway?')) {
+        !await confirm('${app.id}: the signing key changed. Update anyway?')) {
       throw KuriException('not updated: the signing key changed');
     }
     final entry = await DesktopEntry.read(image, dir, fallbackName: app.name);
@@ -181,6 +185,34 @@ Future<void> installUpdate(App app, Release release) async {
     await entry.install(app);
     print('${app.id}: updated');
   });
+}
+
+/// Replaces the running Kuri program with the latest release.
+Future<void> selfUpdate(String version, {required bool checkOnly}) async {
+  if (version == 'dev') {
+    throw KuriException('this is a development build; it cannot update itself');
+  }
+  final release = await resolveKuri();
+  if (Version.parse(release.version!) <= Version.parse(version)) {
+    return print('kuri: up to date ($version)');
+  }
+  print('kuri: $version → ${release.version}');
+  if (checkOnly) return;
+
+  final program = Platform.resolvedExecutable;
+  final staged = File('$program.new'); // Same folder, so the swap is atomic.
+  try {
+    await download(release, staged);
+    await Process.run('chmod', ['755', staged.path]);
+    final trial = await Process.run(staged.path, ['--version']);
+    if (trial.exitCode != 0) {
+      throw KuriException('not updated: the new version does not run here');
+    }
+    staged.renameSync(program);
+  } finally {
+    if (staged.existsSync()) staged.deleteSync();
+  }
+  print('kuri: updated');
 }
 
 Future<void> rollback(App app) async {
@@ -226,7 +258,7 @@ Future<void> remove(App app, {required bool purge}) async {
   final data = _dataDirs(app);
   if (data.isEmpty) return print('No app data found');
   print('Possible app data:\n${data.map((dir) => '  $dir').join('\n')}');
-  if (confirm('Delete all of it permanently?')) {
+  if (await confirm('Delete all of it permanently?')) {
     for (final dir in data) {
       Directory(dir).deleteSync(recursive: true);
     }

@@ -10,9 +10,11 @@ Install, update, roll back and cleanly remove AppImages on Linux. No root needed
 curl -fsSL https://raw.githubusercontent.com/sabbaghpierre/kuri/main/install.sh | bash
 ```
 
-Works on x86_64 and ARM64. Run it again to upgrade Kuri. Then run `kuri doctor` to check that your system can run AppImages.
+Works on x86_64 and ARM64. Later, upgrade Kuri with `kuri self-update`. Then run `kuri doctor` to check that your system can run AppImages.
 
 ## Use
+
+Run `kuri` on its own to browse, update and manage your apps with the keyboard or mouse. Or use the commands:
 
 ```sh
 kuri add localsend/localsend    # from GitHub, a URL or a local file

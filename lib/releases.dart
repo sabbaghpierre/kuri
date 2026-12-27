@@ -30,6 +30,8 @@ final _client = HttpClient()
 
 void closeClient() => _client.close(force: true);
 
+final _arch = Abi.current() == Abi.linuxArm64 ? 'arm64' : 'x64';
+
 final _versionPattern = RegExp(
   r'\d+(?:\.\d+)+(?:[-.]?(?:alpha|beta|rc|pre)[.-]?\d*|-\d{1,2}(?!\w))?',
   caseSensitive: false,
@@ -143,15 +145,38 @@ Future<Release> _resolveGitHub(
     'latest-all' || 'latest-pre' => await _newestTag(owner, repo),
     _ => track,
   };
-  final page = tag == null
-      ? null
-      : await _gitHubPage(
-          '$owner/$repo/releases/expanded_assets/${Uri.encodeComponent(tag)}',
-        );
-  if (tag == null || page == null) {
-    throw KuriException('no "$track" release found for $owner/$repo');
+  final assets = tag == null ? null : await _gitHubAssets(owner, repo, tag);
+  if (assets == null) {
+    final wanted = track.startsWith('latest') ? '' : '"$track" ';
+    throw KuriException('no ${wanted}release found for $owner/$repo');
   }
+  return _pickAsset(assets, assetPattern.replaceFirst(RegExp(r'\.zsync$'), ''));
+}
 
+/// Finds the latest build of Kuri itself.
+Future<Release> resolveKuri() async {
+  const owner = 'sabbaghpierre', repo = 'kuri';
+  final tag = await _latestStableTag(owner, repo);
+  final assets = tag == null ? null : await _gitHubAssets(owner, repo, tag);
+  final build = assets
+      ?.where((asset) => asset.assetName == 'kuri-linux-$_arch')
+      .firstOrNull;
+  if (build?.digest == null) {
+    throw KuriException('no verifiable Kuri build found for $_arch');
+  }
+  return build!;
+}
+
+/// Lists every file in a release, or returns null when there is no release.
+Future<List<Release>?> _gitHubAssets(
+  String owner,
+  String repo,
+  String tag,
+) async {
+  final page = await _gitHubPage(
+    '$owner/$repo/releases/expanded_assets/${Uri.encodeComponent(tag)}',
+  );
+  if (page == null) return null;
   final version = findVersion(tag) ?? tag;
   final assets = <Release>[];
   for (final row in page.split('<li').skip(1)) {
@@ -172,7 +197,7 @@ Future<Release> _resolveGitHub(
       ),
     );
   }
-  return _pickAsset(assets, assetPattern.replaceFirst(RegExp(r'\.zsync$'), ''));
+  return assets;
 }
 
 /// Reads only the redirect, because the release page itself is slow to load.
@@ -231,8 +256,7 @@ Release _pickAsset(List<Release> assets, String pattern) {
     (a) => a.assetName.toLowerCase().endsWith('.appimage'),
   );
   final matches = images.where((a) => glob.hasMatch(a.assetName));
-  final arch = Abi.current() == Abi.linuxArm64 ? 'arm64' : 'x64';
-  final exact = matches.where((a) => _archOf(a.assetName) == arch).toList();
+  final exact = matches.where((a) => _archOf(a.assetName) == _arch).toList();
   final candidates = exact.isNotEmpty
       ? exact
       : matches.where((a) => _archOf(a.assetName) == null).toList();
@@ -244,7 +268,7 @@ Release _pickAsset(List<Release> assets, String pattern) {
       .join();
   throw KuriException(
     candidates.isEmpty
-        ? 'no AppImage matches "$pattern" on $arch; the release has:$names'
+        ? 'no AppImage matches "$pattern" on $_arch; the release has:$names'
         : 'several AppImages match; choose one with --asset:$names',
   );
 }
@@ -399,14 +423,14 @@ Future<void> download(Release release, File destination) async {
       .map((chunk) {
         received += chunk.length;
         final percent = total > 0 ? received * 100 ~/ total : 0;
-        if (stdout.hasTerminal && percent != shown) {
-          stdout.write('\rDownloading… $percent%');
+        if (percent != shown) {
+          showProgress(percent);
           shown = percent;
         }
         return chunk;
       })
       .pipe(destination.openWrite());
-  if (stdout.hasTerminal) stdout.write('\r\x1b[K');
+  showProgress(null);
 
   final expected = release.digest;
   if (expected != null &&

@@ -1,0 +1,777 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:nocterm/nocterm.dart' hide App;
+import 'package:path/path.dart' as p;
+
+import 'actions.dart';
+import 'app.dart';
+import 'app_icon.dart';
+import 'common.dart' as common;
+
+Future<void> runTui(String version) async {
+  App.all(); // Reports unreadable app data before the screen is taken over.
+  // nocterm's own runApp also serves its log, pasted text included, to any
+  // program on this computer, so start without it.
+  await runZoned(
+    () async {
+      _setSuspendKey('undef');
+      final terminal = Terminal(StdioBackend());
+      final binding = TerminalBinding(terminal)..initialize();
+      // nocterm misreads arrow keys in Kitty's keyboard mode with Num Lock on.
+      terminal.write('\x1b[=0u');
+      binding.attachRootComponent(KuriTui(version: version));
+      await binding.runEventLoop();
+    },
+    // Stray output would garble the screen.
+    zoneSpecification: ZoneSpecification(
+      print: (_, _, _, _) {},
+      handleUncaughtError: (_, _, _, _, _) {},
+    ),
+  );
+}
+
+/// Ctrl+Z would leave the shell with a garbled screen, so it is off in the TUI.
+void _setSuspendKey(String key) =>
+    Process.runSync('sh', ['-c', r'stty susp "$1" </dev/tty', 'sh', key]);
+
+// Mid-tones, so they stay readable on dark and light terminals.
+const _accent = Color.fromRGB(205, 127, 60);
+const _good = Color.fromRGB(80, 160, 95);
+const _bad = Color.fromRGB(205, 80, 80);
+const _muted = Color.fromRGB(135, 135, 145);
+const _selection = Color.fromRGB(74, 44, 32);
+const _selectedMuted = Color.fromRGB(215, 195, 180);
+
+const _bold = TextStyle(fontWeight: FontWeight.bold);
+const _mutedText = TextStyle(color: _muted);
+
+/// A running or finished task, shown in place of the app details.
+class _Activity {
+  _Activity(this.title);
+
+  final String title;
+  final lines = <String>[];
+  final scroll = AutoScrollController(); // Keeps the newest line in view.
+  int? progress;
+  String? question;
+  Completer<bool>? answer;
+  bool done = false;
+}
+
+/// A one-line text prompt.
+class _Prompt {
+  _Prompt(this.title, this.onSubmit);
+
+  final String title;
+  final void Function(String text) onSubmit;
+  final controller = TextEditingController();
+}
+
+class KuriTui extends StatefulComponent {
+  const KuriTui({super.key, required this.version});
+
+  final String version;
+
+  @override
+  State<KuriTui> createState() => _KuriTuiState();
+}
+
+class _KuriTuiState extends State<KuriTui> {
+  final _scroll = ScrollController();
+  final _checks = <String, UpdateCheck>{};
+  final _checking = <String, Future<void>>{};
+  var _apps = <App>[];
+  var _selected = 0;
+  _Activity? _activity;
+  _Prompt? _prompt;
+
+  App? get _app => _apps.isEmpty ? null : _apps[_selected];
+
+  List<App> get _outdated => [
+    for (final app in _apps)
+      if (_checks[app.id]?.release != null) app,
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    common.confirm = _ask;
+    common.showProgress = (percent) =>
+        _refresh(() => _activity?.progress = percent);
+    _reload();
+  }
+
+  void _refresh(void Function() change) {
+    if (mounted) setState(change);
+  }
+
+  /// Reads the installed apps and checks any without a known update status.
+  void _reload() => _refresh(() {
+    final selected = _app?.id;
+    // A running check saves its own copy of the app, so keep that copy.
+    final busy = {
+      for (final app in _apps)
+        if (_checking.containsKey(app.id)) app.id: app,
+    };
+    _apps = [for (final app in App.all()) busy[app.id] ?? app];
+    final index = _apps.indexWhere((app) => app.id == selected);
+    _selected = index >= 0 ? index : min(_selected, max(0, _apps.length - 1));
+    for (final app in _apps) {
+      if (!_checks.containsKey(app.id) && !_checking.containsKey(app.id)) {
+        _check(app);
+      }
+    }
+  });
+
+  void _check(App app) {
+    _checking[app.id] = checkForUpdate(app).then((check) {
+      _checking.remove(app.id);
+      _refresh(() => _checks[app.id] = check);
+    });
+  }
+
+  /// Runs [action] and shows its output. [apps] are the ones it changes, which
+  /// it should read through [_fresh].
+  Future<void> _run(
+    String title,
+    Future<void> Function() action, {
+    List<App> apps = const [],
+    bool closeWhenDone = false,
+  }) async {
+    final activity = _Activity(title);
+    _refresh(() => _activity = activity);
+    try {
+      // A check saves the app too, so let it finish first.
+      await Future.wait([for (final app in apps) ?_checking[app.id]]);
+      await runZoned(
+        action,
+        zoneSpecification: ZoneSpecification(
+          print: (_, _, _, text) =>
+              _refresh(() => activity.lines.addAll(text.split('\n'))),
+        ),
+      );
+      if (closeWhenDone) _activity = null;
+    } catch (e) {
+      activity.lines.addAll('✗ $e'.split('\n'));
+    }
+    activity
+      ..progress = null
+      ..done = true;
+    for (final app in apps) {
+      _checks.remove(app.id);
+    }
+    _reload();
+  }
+
+  Future<bool> _ask(String question) {
+    final answer = Completer<bool>();
+    _refresh(() {
+      _activity
+        ?..question = question
+        ..answer = answer;
+    });
+    return answer.future;
+  }
+
+  void _answer(_Activity activity, bool yes) {
+    final answer = activity.answer;
+    _refresh(() {
+      activity
+        ..lines.add('${activity.question} ${yes ? 'yes' : 'no'}')
+        ..question = null
+        ..answer = null;
+    });
+    answer?.complete(yes);
+  }
+
+  void _select(int index) {
+    if (_apps.isEmpty) return;
+    _refresh(() => _selected = index.clamp(0, _apps.length - 1));
+    _scroll.ensureIndexVisible(index: _selected);
+  }
+
+  Future<void> _open(App app) async {
+    if (!app.file.existsSync()) {
+      throw common.KuriException('${app.file.path} is missing');
+    }
+    // Detached, so the app outlives Kuri and cannot write over its screen.
+    await Process.start(
+      'sh',
+      [
+        '-c',
+        r'gio launch "$1" || exec "$2"',
+        'sh',
+        app.desktopFile ?? '',
+        app.file.path,
+      ],
+      workingDirectory: common.home,
+      mode: ProcessStartMode.detached,
+    );
+    print('Its window should appear in a moment.');
+  }
+
+  Future<void> _togglePin(App app) async {
+    app.pinned = !app.pinned;
+    app.save();
+  }
+
+  /// Reads [shown] again, and stops if another Kuri has changed it meanwhile.
+  static App _fresh(App shown) {
+    final app = App.find(shown.id);
+    if (app.current.version != shown.current.version ||
+        app.current.releaseId != shown.current.releaseId ||
+        app.updateInfo != shown.updateInfo ||
+        app.pinned != shown.pinned) {
+      throw common.KuriException('it changed in the meantime; try again');
+    }
+    return app;
+  }
+
+  Future<void> _updateAll(List<App> apps) async {
+    for (final app in apps) {
+      final (:message, :release, failed: _) = _checks[app.id]!;
+      print('${app.name} $message');
+      try {
+        await installUpdate(_fresh(app), release!);
+      } on Exception catch (e) {
+        print('✗ ${app.id}: $e');
+      }
+    }
+  }
+
+  Future<void> _remove(App app) async {
+    if (!await common.confirm('Remove ${app.name}?')) return;
+    final purge = await common.confirm('Also look for its leftover data?');
+    await remove(app, purge: purge);
+  }
+
+  Future<void> _doctor() async {
+    final problems = await doctor(fix: false);
+    if (problems > 0 && await common.confirm('Repair what Kuri can?')) {
+      await Future.wait(_checking.values); // Checks save apps too.
+      await doctor(fix: true);
+    }
+  }
+
+  /// Asks for a link, accepting the CLI's `--name` and `--asset` after it.
+  void _promptForTarget(
+    String title,
+    void Function(String target, Map<String, String> options) onSubmit,
+  ) => _refresh(() {
+    _prompt = _Prompt(title, (text) {
+      _refresh(() => _prompt = null);
+      final options = <String, String>{};
+      final target = text
+          .replaceAll('\n', '')
+          .replaceAllMapped(RegExp(r'\s--(name|asset)\s+(?:"([^"]+)"|(\S+))'), (
+            match,
+          ) {
+            options[match[1]!] = match[2] ?? match[3]!;
+            return '';
+          })
+          .trim()
+          // Terminals quote the path of a file dropped on them.
+          .replaceFirstMapped(
+            RegExp(r'''^(['"])(.+)\1$'''),
+            (match) => match[2]!,
+          );
+      if (target.isEmpty) return;
+      onSubmit(
+        target.startsWith('~/')
+            ? p.join(common.home, target.substring(2))
+            : target,
+        options,
+      );
+    });
+  });
+
+  static void _quit() {
+    _setSuspendKey('^Z');
+    stdout.write('\x1b[?2004l'); // nocterm leaves bracketed paste mode on.
+    shutdownApp();
+  }
+
+  static bool _isCtrlC(KeyboardEvent event) =>
+      event.matches(LogicalKey.keyC, ctrl: true);
+
+  void _closeActivity() {
+    if (_activity?.done ?? false) _refresh(() => _activity = null);
+  }
+
+  bool _onKey(KeyboardEvent event) {
+    if (_isCtrlC(event)) _quit();
+    if (_prompt != null) return false;
+    if (event.isControlPressed) return false;
+    final key = event.logicalKey;
+
+    final activity = _activity;
+    if (activity != null && activity.scroll.maxScrollExtent > 0) {
+      final scroll = switch (key) {
+        LogicalKey.arrowUp => activity.scroll.scrollUp,
+        LogicalKey.arrowDown => activity.scroll.scrollDown,
+        LogicalKey.pageUp => activity.scroll.pageUp,
+        LogicalKey.pageDown => activity.scroll.pageDown,
+        _ => null,
+      };
+      if (scroll != null) {
+        scroll();
+        return true;
+      }
+    }
+    if (activity != null && !activity.done) {
+      if (activity.question != null) {
+        if (event.character == 'y') _answer(activity, true);
+        if (event.character == 'n' || key == LogicalKey.escape) {
+          _answer(activity, false);
+        }
+      }
+      return true;
+    }
+    if (activity != null) {
+      _closeActivity();
+      if (key == LogicalKey.escape || key == LogicalKey.enter) return true;
+    }
+
+    if (key == LogicalKey.arrowDown || event.character == 'j') {
+      _select(_selected + 1);
+    } else if (key == LogicalKey.arrowUp || event.character == 'k') {
+      _select(_selected - 1);
+    } else if (event.character == 'q') {
+      _quit();
+    } else {
+      _onAction(key == LogicalKey.enter ? 'enter' : event.character);
+    }
+    return true;
+  }
+
+  void _onAction(String? key) {
+    switch (key) {
+      case 'a':
+        _promptForTarget(
+          'Add an app: owner/repo, link or file',
+          (target, options) => _run(
+            'Adding $target',
+            () => add(target, name: options['name'], asset: options['asset']),
+          ),
+        );
+      case 'i':
+        _run('Importing AppImages', () => adopt([]));
+      case 'U' when _outdated.isNotEmpty:
+        final apps = _outdated;
+        _run('Updating all', () => _updateAll(apps), apps: apps);
+      case 'r':
+        _checks.clear();
+        _reload();
+      case 'd':
+        _run('Checking your system', _doctor);
+    }
+
+    final app = _app;
+    if (app == null) return;
+    switch (key) {
+      case 'enter':
+        _run('Opening ${app.name}', () => _open(app));
+      case 'u' when _checks[app.id]?.release != null:
+        _run('Updating ${app.name}', () => _updateAll([app]), apps: [app]);
+      case 'b' when app.previous != null:
+        _run(
+          'Rolling back ${app.name}',
+          () => rollback(_fresh(app)),
+          apps: [app],
+        );
+      case 'p':
+        _run(
+          '${app.pinned ? 'Unpinning' : 'Pinning'} ${app.name}',
+          () => _togglePin(_fresh(app)),
+          apps: [app],
+          closeWhenDone: true,
+        );
+      case 's':
+        _promptForTarget(
+          'Update ${app.name} from: owner/repo or link',
+          (target, options) => _run(
+            'Setting the update source',
+            () => setSource(_fresh(app), target, asset: options['asset']),
+            apps: [app],
+          ),
+        );
+      case 'x':
+        _run('Removing ${app.name}', () => _remove(_fresh(app)), apps: [app]);
+    }
+  }
+
+  @override
+  Component build(BuildContext context) => Focusable(
+    focused: true,
+    onKeyEvent: _onKey,
+    child: LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth >= 76;
+        final activity = _activity;
+        final app = _app;
+        final side = activity != null
+            ? _buildActivity(activity)
+            : wide && app != null
+            ? _details(app)
+            : null;
+        return Container(
+          padding: const EdgeInsets.symmetric(horizontal: 1),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _header(),
+              Expanded(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (wide || activity == null) Expanded(child: _list()),
+                    if (wide && side != null) const SizedBox(width: 1),
+                    if (side != null) Expanded(child: side),
+                  ],
+                ),
+              ),
+              _footer(),
+            ],
+          ),
+        );
+      },
+    ),
+  );
+
+  Component _header() {
+    final size = _apps.fold(0, (total, app) => total + app.size);
+    final count = _apps.length;
+    final updates = _outdated.length;
+    return Row(
+      children: [
+        const Text(
+          '◆ kuri',
+          style: TextStyle(color: _accent, fontWeight: FontWeight.bold),
+        ),
+        Text(' ${component.version}', style: _mutedText),
+        const SizedBox(width: 2),
+        Expanded(
+          child: RichText(
+            textAlign: TextAlign.right,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            text: TextSpan(
+              children: [
+                if (updates > 0)
+                  TextSpan(
+                    text: '$updates ${updates == 1 ? 'update' : 'updates'} · ',
+                    style: const TextStyle(
+                      color: _accent,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                TextSpan(
+                  text:
+                      '$count ${count == 1 ? 'app' : 'apps'} · '
+                      '${common.formatSize(size)}',
+                  style: _mutedText,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Component _panel(String title, Component child) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 1),
+    decoration: BoxDecoration(
+      border: BoxBorder.all(color: _muted, style: BoxBorderStyle.rounded),
+      title: BorderTitle(text: title),
+    ),
+    child: child,
+  );
+
+  Component _list() => _panel(
+    'Apps',
+    _apps.isEmpty
+        ? const SizedBox.expand(
+            child: Text(
+              '\nNo apps yet.\n\n'
+              'a  add one\n'
+              'i  import AppImages you already have',
+            ),
+          )
+        : LayoutBuilder(
+            // Only whole rows: image icons cannot be cut off at the edge.
+            builder: (context, constraints) => Align(
+              alignment: Alignment.topCenter,
+              child: SizedBox(
+                height: max(1, constraints.maxHeight ~/ 3) * 3,
+                child: ListView(
+                  controller: _scroll,
+                  children: [
+                    for (final (index, app) in _apps.indexed) _row(index, app),
+                  ],
+                ),
+              ),
+            ),
+          ),
+  );
+
+  Component _row(int index, App app) {
+    final selected = index == _selected;
+    final (label, color) = _status(app);
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        _closeActivity();
+        _select(index);
+      },
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 1),
+        child: Container(
+          height: 2,
+          color: selected ? _selection : null,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                selected ? '▌\n▌' : ' \n ',
+                style: const TextStyle(color: _accent),
+              ),
+              AppIcon(app, key: ValueKey(app.id), width: 4),
+              const SizedBox(width: 2),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      app.name,
+                      style: selected
+                          ? _bold.copyWith(color: Colors.white)
+                          : _bold,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    Text(
+                      '${app.current.version} · ${common.formatSize(app.size)}',
+                      style: selected
+                          ? const TextStyle(color: _selectedMuted)
+                          : _mutedText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              Text(
+                ' $label ',
+                style: TextStyle(
+                  color: selected && color == _muted ? _selectedMuted : color,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  (String, Color) _status(App app) {
+    final check = _checks[app.id];
+    if (check == null) return ('checking…', _muted);
+    if (check.failed) return ('✗ error', _bad);
+    final release = check.release;
+    if (release != null) return ('↑ ${release.version ?? 'new'}', _accent);
+    if (app.pinned) return ('pinned', _muted);
+    if (app.updateInfo == null) return ('no source', _muted);
+    return ('✓', _good);
+  }
+
+  Component _details(App app) {
+    final (label, color) = _status(app);
+    final facts = {
+      'Version': app.current.version,
+      'Previous': app.previous?.version ?? 'none',
+      'Size': common.formatSize(app.size),
+      'Updated': app.updatedAt.toString().split(' ').first,
+      'Source': _sourceOf(app),
+      'Command': app.ownsCommand ? app.id : 'none',
+    };
+    return _panel(
+      app.name,
+      LayoutBuilder(
+        builder: (context, constraints) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Outside the scroll view, as image icons cannot be cut off.
+            if (constraints.maxHeight >= 18) ...[
+              const SizedBox(height: 1),
+              AppIcon(app, key: ValueKey('${app.id}-large'), width: 16),
+              const SizedBox(height: 1),
+            ],
+            Expanded(
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      app.updateInfo == null
+                          ? 'No update source. Press s to set one.'
+                          : _checks[app.id]?.message ?? label,
+                      style: TextStyle(color: color),
+                    ),
+                    const SizedBox(height: 1),
+                    for (final MapEntry(:key, :value) in facts.entries)
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(key.padRight(10), style: _mutedText),
+                          Expanded(child: Text(value)),
+                        ],
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static String _sourceOf(App app) => switch (app.updateInfo?.split('|')) {
+    null => 'none',
+    ['gh-releases-zsync', final owner, final repo, ...] =>
+      'GitHub $owner/$repo',
+    [_, final url, ...] => url,
+    final other => other.join('|'),
+  };
+
+  Component _buildActivity(_Activity activity) {
+    final progress = activity.progress;
+    final question = activity.question;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _closeActivity,
+      child: _panel(
+        activity.title,
+        SizedBox.expand(
+          child: ListView(
+            controller: activity.scroll,
+            children: [
+              for (final line in activity.lines)
+                Text(
+                  line,
+                  style: line.startsWith('✗')
+                      ? const TextStyle(color: _bad)
+                      : null,
+                ),
+              if (progress != null) ...[
+                Text('Downloading $progress%', style: _mutedText),
+                ProgressBar(value: progress / 100, valueColor: _accent),
+              ] else if (question != null)
+                Text(question, style: _bold)
+              else if (!activity.done)
+                const Text('Working…', style: _mutedText),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Component _footer() {
+    final prompt = _prompt;
+    if (prompt != null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('${prompt.title}   Enter confirm · Esc cancel', style: _bold),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('› ', style: TextStyle(color: _accent)),
+              Expanded(
+                child: TextField(
+                  controller: prompt.controller,
+                  focused: true,
+                  maxLines: 5, // Long links wrap; Enter still submits.
+                  style: const TextStyle(),
+                  cursorColor: _accent,
+                  onSubmitted: prompt.onSubmit,
+                  onKeyEvent: (event) {
+                    if (_isCtrlC(event)) _quit();
+                    if (event.logicalKey != LogicalKey.escape) return false;
+                    _refresh(() => _prompt = null);
+                    return true;
+                  },
+                ),
+              ),
+            ],
+          ),
+        ],
+      );
+    }
+
+    final app = _app;
+    final activity = _activity;
+    // Always two lines, so the panels above never move.
+    if (activity != null) {
+      return _keys([
+        if (activity.question != null)
+          {'y': 'yes', 'n': 'no'}
+        else if (activity.done)
+          {'Esc': 'back'}
+        else
+          {'Ctrl+C': 'stop and quit'},
+        {},
+      ]);
+    }
+    return _keys([
+      if (app == null)
+        {}
+      else
+        {
+          'Enter': 'open',
+          if (_checks[app.id]?.release != null) 'u': 'update',
+          if (app.previous != null) 'b': 'roll back',
+          'p': app.pinned ? 'unpin' : 'pin',
+          's': 'source',
+          'x': 'remove',
+        },
+      {
+        'a': 'add',
+        'i': 'import',
+        if (_outdated.isNotEmpty) 'U': 'update all',
+        'r': 'refresh',
+        'd': 'doctor',
+        'q': 'quit',
+      },
+    ]);
+  }
+
+  static Component _keys(List<Map<String, String>> lines) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [for (final keys in lines) _keyLine(keys)],
+  );
+
+  static Component _keyLine(Map<String, String> keys) {
+    return RichText(
+      maxLines: 1,
+      text: TextSpan(
+        children: [
+          for (final MapEntry(:key, :value) in keys.entries) ...[
+            TextSpan(
+              text: key == keys.keys.first ? key : '  $key',
+              style: const TextStyle(
+                color: _accent,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            TextSpan(text: ' $value', style: _mutedText),
+          ],
+        ],
+      ),
+    );
+  }
+}

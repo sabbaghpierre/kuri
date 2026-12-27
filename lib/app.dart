@@ -130,8 +130,13 @@ class App {
     return true;
   }
 
-  void save() => File(p.join(dir.path, 'app.json'))
-      .writeAsStringSync(const JsonEncoder.withIndent('  ').convert(toJson()));
+  void save() {
+    final path = p.join(dir.path, 'app.json');
+    // Renaming replaces the old file in one step, so it is never half-written.
+    File('$path.$pid')
+      ..writeAsStringSync(const JsonEncoder.withIndent('  ').convert(toJson()))
+      ..renameSync(path);
+  }
 
   Map<String, dynamic> toJson() => {
     'id': id,

@@ -45,7 +45,19 @@ String formatSize(int bytes) => bytes >= 1e9
 /// so finished files can be moved into place atomically.
 Future<T> withStaging<T>(Future<T> Function(Directory dir) action) async {
   final root = await Directory(kuriDir).create(recursive: true);
-  final dir = await root.createTemp('staging-');
+  // Clear what interrupted runs left behind, but not other running Kuris.
+  for (final old in root.listSync().whereType<Directory>()) {
+    final name = p.basename(old.path);
+    if (name.startsWith('staging-') &&
+        !Directory('/proc/${name.split('-')[1]}').existsSync()) {
+      try {
+        old.deleteSync(recursive: true);
+      } on FileSystemException {
+        // Another Kuri cleared it first.
+      }
+    }
+  }
+  final dir = await root.createTemp('staging-$pid-');
   try {
     return await action(dir);
   } finally {
@@ -53,8 +65,16 @@ Future<T> withStaging<T>(Future<T> Function(Directory dir) action) async {
   }
 }
 
-bool confirm(String question) {
+// How Kuri talks to the user while working. The TUI replaces both.
+
+Future<bool> Function(String question) confirm = (question) async {
   if (!stdin.hasTerminal) return false;
   stdout.write('$question [y/N] ');
   return stdin.readLineSync()?.trim().toLowerCase() == 'y';
-}
+};
+
+/// Receives the download percentage, then null when the download ends.
+void Function(int? percent) showProgress = (percent) {
+  if (!stdout.hasTerminal) return;
+  stdout.write(percent == null ? '\r\x1b[K' : '\rDownloading… $percent%');
+};
