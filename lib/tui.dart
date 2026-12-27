@@ -16,7 +16,10 @@ Future<void> runTui(String version) async {
   // program on this computer, so start without it.
   await runZoned(
     () async {
-      _setSuspendKey('undef');
+      detectImages();
+      _stty(
+        'susp undef',
+      ); // Ctrl+Z would leave the shell with a garbled screen.
       final terminal = Terminal(StdioBackend());
       final binding = TerminalBinding(terminal)..initialize();
       // nocterm misreads arrow keys in Kitty's keyboard mode with Num Lock on.
@@ -32,9 +35,8 @@ Future<void> runTui(String version) async {
   );
 }
 
-/// Ctrl+Z would leave the shell with a garbled screen, so it is off in the TUI.
-void _setSuspendKey(String key) =>
-    Process.runSync('sh', ['-c', r'stty susp "$1" </dev/tty', 'sh', key]);
+void _stty(String arguments) =>
+    Process.runSync('sh', ['-c', 'stty $arguments </dev/tty']);
 
 // Mid-tones, so they stay readable on dark and light terminals.
 const _accent = Color.fromRGB(205, 127, 60);
@@ -48,16 +50,7 @@ const _bold = TextStyle(fontWeight: FontWeight.bold);
 const _mutedText = TextStyle(color: _muted);
 
 /// The height of an app in the list: its icon and an empty line.
-const _rowHeight = 5;
-
-/// Scrolls by whole apps, as image icons cannot be cut off at the edge.
-class _ListScroll extends ScrollController {
-  @override
-  void scrollUp([double lines = 1]) => scrollBy(-1.0 * _rowHeight);
-
-  @override
-  void scrollDown([double lines = 1]) => scrollBy(1.0 * _rowHeight);
-}
+const _rowHeight = AppIcon.height + 1;
 
 /// A running or finished task, shown in place of the app details.
 class _Activity {
@@ -91,7 +84,7 @@ class KuriTui extends StatefulComponent {
 }
 
 class _KuriTuiState extends State<KuriTui> {
-  final _scroll = _ListScroll();
+  final _scroll = ScrollController();
   final _checks = <String, UpdateCheck>{};
   final _checking = <String, Future<void>>{};
   var _apps = <App>[];
@@ -301,7 +294,7 @@ class _KuriTuiState extends State<KuriTui> {
   });
 
   static void _quit() {
-    _setSuspendKey('^Z');
+    _stty('susp ^Z icanon echo'); // nocterm leaves the last two off.
     stdout.write('\x1b[?2004l'); // nocterm leaves bracketed paste mode on.
     shutdownApp();
   }
@@ -513,23 +506,11 @@ class _KuriTuiState extends State<KuriTui> {
               'i  import AppImages you already have',
             ),
           )
-        : LayoutBuilder(
-            // Only whole rows, for the same reason as in _ListScroll.
-            builder: (context, constraints) => Align(
-              alignment: Alignment.topCenter,
-              child: SizedBox(
-                height:
-                    1.0 *
-                    _rowHeight *
-                    max(1, constraints.maxHeight ~/ _rowHeight),
-                child: ListView(
-                  controller: _scroll,
-                  children: [
-                    for (final (index, app) in _apps.indexed) _row(index, app),
-                  ],
-                ),
-              ),
-            ),
+        : ListView(
+            controller: _scroll,
+            children: [
+              for (final (index, app) in _apps.indexed) _row(index, app),
+            ],
           ),
   );
 
@@ -551,16 +532,16 @@ class _KuriTuiState extends State<KuriTui> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                selected ? '▌\n▌\n▌\n▌' : ' ',
+                selected ? List.filled(AppIcon.height, '▌').join('\n') : ' ',
                 style: const TextStyle(color: _accent),
               ),
-              AppIcon(app, key: ValueKey(app.id), width: 8),
+              AppIcon(app, key: ValueKey(app.id), pixelated: true),
               const SizedBox(width: 2),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const SizedBox(height: 1),
+                    const SizedBox(height: AppIcon.height / 2 - 1),
                     Text(
                       app.name,
                       style: selected
@@ -577,13 +558,17 @@ class _KuriTuiState extends State<KuriTui> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
+                    Text(
+                      label,
+                      style: TextStyle(
+                        color: selected && color == _muted
+                            ? _selectedMuted
+                            : color,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ],
-                ),
-              ),
-              Text(
-                '\n $label ',
-                style: TextStyle(
-                  color: selected && color == _muted ? _selectedMuted : color,
                 ),
               ),
             ],
@@ -632,7 +617,7 @@ class _KuriTuiState extends State<KuriTui> {
             // Outside the scroll view, as image icons cannot be cut off.
             if (constraints.maxHeight >= 18) ...[
               const SizedBox(height: 1),
-              AppIcon(app, key: ValueKey('${app.id}-large'), width: 16),
+              AppIcon(app, key: ValueKey('${app.id}-large')),
               const SizedBox(height: 1),
             ],
             Expanded(

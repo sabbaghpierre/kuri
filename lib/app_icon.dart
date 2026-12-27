@@ -7,21 +7,57 @@ import 'package:nocterm/nocterm.dart' hide App;
 import 'app.dart';
 import 'svg.dart';
 
+/// Whether the terminal can show real images; set by [detectImages].
+bool _showsImages = false;
+
+/// Asks the terminal whether it supports Kitty's image protocol. Its name says
+/// too little: Zellij, for example, depends on the terminal it runs in.
+/// Call this before anything else reads the keyboard.
+void detectImages() {
+  // These would show the question as the window title.
+  final env = Platform.environment;
+  if (env.containsKey('TMUX') || env.containsKey('STY')) return;
+
+  String stty(String arguments) => Process.runSync('sh', [
+    '-c',
+    'stty $arguments </dev/tty',
+  ]).stdout.toString().trim();
+
+  final settings = stty('-g');
+  stty('-icanon -echo min 0 time 10'); // Reading gives up after a second.
+  try {
+    // Every terminal answers the second question, so the wait ends there. The
+    // line is cleared for terminals that print the first one.
+    stdout.write('\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\r\x1b[K');
+    var answer = '';
+    while (!answer.contains(RegExp(r'\x1b\[\?[\d;]*c'))) {
+      final byte = stdin.readByteSync();
+      if (byte < 0) break;
+      answer += String.fromCharCode(byte);
+    }
+    _showsImages = answer.contains('_Gi=31;OK');
+  } finally {
+    stty(settings);
+  }
+}
+
 /// Shows an app's icon, or its first letter when the icon cannot be drawn.
 class AppIcon extends StatelessComponent {
-  const AppIcon(this.app, {super.key, required this.width});
+  const AppIcon(this.app, {super.key, this.pixelated = false});
+
+  /// In terminal cells, which are about twice as tall as they are wide.
+  static const width = 16, height = 8;
 
   final App app;
 
-  /// In terminal cells, which are about twice as tall as they are wide.
-  final int width;
+  /// Whether to draw with block characters even if real images are possible.
+  final bool pixelated;
 
   @override
   Component build(BuildContext context) {
-    final height = width ~/ 2;
     final letter = Container(
-      width: width.toDouble(),
-      height: height.toDouble(),
+      width: 1.0 * width,
+      height: 1.0 * height,
       color: const Color.fromRGB(164, 72, 42),
       child: Center(
         child: Text(
@@ -35,72 +71,53 @@ class AppIcon extends StatelessComponent {
     );
     final icon = app.icon;
     if (icon == null) return letter;
-    // Block characters show one pixel per column and two per row.
-    final pixels = _protocol == ImageProtocol.unicodeBlocks ? width : 128;
+    final asBlocks = pixelated || !_showsImages;
     // ignore: experimental_member_use
     return Image(
-      image: _IconImage(icon, pixels, app.updatedAt),
+      image: _IconImage(icon, app.updatedAt, asBlocks: asBlocks),
       width: width,
       height: height,
-      protocol: _protocol,
-      placeholder: letter,
+      protocol: asBlocks ? ImageProtocol.unicodeBlocks : ImageProtocol.kitty,
+      // Empty, because old text would show through a transparent image.
+      placeholder: SizedBox(width: 1.0 * width, height: 1.0 * height),
       errorWidget: letter,
     );
   }
 }
 
-/// nocterm's own detection expects Sixel from every xterm-like terminal, which
-/// prints garbage in many of them, and its Sixel images erase nearby text.
-final ImageProtocol _protocol = () {
-  final env = Platform.environment;
-  final names = '${env['TERM']} ${env['TERM_PROGRAM']}'.toLowerCase();
-  if (env.containsKey('TMUX') ||
-      env.containsKey('ZELLIJ') ||
-      names.contains('screen')) {
-    return ImageProtocol.unicodeBlocks;
-  }
-  if (names.contains(RegExp('kitty|ghostty|wezterm'))) {
-    return ImageProtocol.kitty;
-  }
-  return ImageProtocol.unicodeBlocks;
-}();
-
 class _IconImage extends ImageProvider {
-  const _IconImage(this.path, this.size, this.updatedAt);
+  const _IconImage(this.path, this.updatedAt, {required this.asBlocks});
 
   final String path;
-  final int size;
   final DateTime updatedAt;
+  final bool asBlocks;
 
   @override
   Future<ImageData> resolve() {
-    final path = this.path, size = this.size;
-    return Isolate.run(() => _load(path, size));
+    final path = this.path, asBlocks = this.asBlocks;
+    return Isolate.run(() => _load(path, asBlocks));
   }
 
-  static Future<ImageData> _load(String path, int size) async {
+  static Future<ImageData> _load(String path, bool asBlocks) async {
+    // Block characters show one pixel per column and two per row.
+    final size = asBlocks ? AppIcon.width : 160;
     final bytes = await File(path).readAsBytes();
     final decoded = path.endsWith('.svg')
-        ? drawSvg(bytes, 128)
+        ? drawSvg(bytes, 256)
         : img.decodeImage(bytes);
     if (decoded == null) throw FormatException('unreadable icon', path);
     final resized = img.copyResize(
       decoded.convert(format: img.Format.uint8, numChannels: 4),
       width: size,
       height: size,
-      interpolation: img.Interpolation.average,
+      interpolation: decoded.width < size
+          ? img.Interpolation.cubic
+          : img.Interpolation.average,
     );
-    if (_protocol == ImageProtocol.unicodeBlocks) {
+    if (asBlocks) {
       // Blocks blend with black, so soft edges would get dark fringes.
       for (final pixel in resized) {
         pixel.a = pixel.a < 128 ? 0 : 255;
-      }
-    } else {
-      // nocterm leaves old text under images, so cover it with a solid tile.
-      for (final pixel in resized) {
-        final opacity = pixel.a / 255;
-        num blend(num color) => color * opacity + 45 * (1 - opacity);
-        pixel.setRgba(blend(pixel.r), blend(pixel.g), blend(pixel.b), 255);
       }
     }
     return ImageData(
@@ -114,9 +131,9 @@ class _IconImage extends ImageProvider {
   bool operator ==(Object other) =>
       other is _IconImage &&
       other.path == path &&
-      other.size == size &&
-      other.updatedAt == updatedAt;
+      other.updatedAt == updatedAt &&
+      other.asBlocks == asBlocks;
 
   @override
-  int get hashCode => Object.hash(path, size, updatedAt);
+  int get hashCode => Object.hash(path, updatedAt, asBlocks);
 }
