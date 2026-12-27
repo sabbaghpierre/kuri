@@ -23,7 +23,7 @@ kuri list                       # installed apps
 kuri info localsend             # version, source, size and location
 kuri update                     # update everything; --check only looks
 kuri source localsend localsend/localsend   # set where updates come from
-kuri rollback localsend         # return to the previous version and pin it
+kuri rollback localsend         # return to the previous version and skip the one you left
 kuri pin localsend              # stop updates; unpin allows them again
 kuri remove localsend           # --purge also offers to delete its data
 kuri doctor --fix               # repair menu entries, icons and commands
