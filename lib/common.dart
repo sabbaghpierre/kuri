@@ -1,6 +1,6 @@
+import 'dart:convert';
 import 'dart:io';
 
-import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 class KuriException implements Exception {
@@ -21,15 +21,25 @@ String xdgDir(String variable, String fallback) {
   return value.isEmpty ? p.join(home, fallback) : value;
 }
 
+/// Reads text that other programs wrote, which may not be valid UTF-8.
+const lenientUtf8 = Utf8Codec(allowMalformed: true);
+
 bool exists(String path) =>
     FileSystemEntity.typeSync(path, followLinks: false) !=
     FileSystemEntityType.notFound;
 
 /// [algorithm] is `sha256` or `sha1`; the result looks like `sha256:<hex>`.
 Future<String> digestOf(File file, String algorithm) async {
-  final hash = algorithm == 'sha1' ? sha1 : sha256;
-  return '$algorithm:${await hash.bind(file.openRead()).first}';
+  final result = await Process.run('${algorithm}sum', [file.path]);
+  if (result.exitCode != 0) {
+    throw KuriException('cannot read ${file.path}: ${result.stderr}');
+  }
+  return '$algorithm:${(result.stdout as String).split(' ').first}';
 }
+
+String formatSize(int bytes) => bytes >= 1e9
+    ? '${(bytes / 1e9).toStringAsFixed(1)} GB'
+    : '${(bytes / 1e6).toStringAsFixed(1)} MB';
 
 /// Runs [action] in a temporary directory on the same filesystem as the apps,
 /// so finished files can be moved into place atomically.

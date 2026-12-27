@@ -49,6 +49,7 @@ Future<void> add(String target, {String? name, String? asset}) => withStaging((
           findVersion(fileName) ??
           'unknown',
       releaseId: release?.id,
+      digest: release?.digest,
       signingKey: image.signingKey,
     ),
   );
@@ -95,7 +96,7 @@ Future<void> adopt(List<String> dirs) async {
     try {
       await add(file.path);
       print('The original is still at ${file.path}');
-    } on KuriException catch (e) {
+    } on Exception catch (e) {
       print('Skipped: $e');
     }
   }
@@ -110,34 +111,48 @@ Future<void> setSource(App app, String target, {String? asset}) async {
       'download page instead',
     );
   }
-  // Without a checksum, an equal size avoids downloading the same file again.
-  final sameSize = release.digest == null && release.size == app.size;
-  if (sameSize || await app.isCurrent(release)) {
-    app.current = Build(
-      version: release.version ?? app.current.version,
-      releaseId: release.id,
-      signingKey: app.current.signingKey,
-    );
-  }
+  // Forget the old source's details, then see if this file is its latest.
+  app.current = Build(
+    version: app.current.version,
+    signingKey: app.current.signingKey,
+  );
+  await app.isCurrent(release);
   app.updateInfo = updateInfo;
   app.save();
   print('${app.id}: updates now come from $target');
 }
 
-Future<void> update(App app, {required bool checkOnly}) async {
+typedef UpdateCheck = ({Release? release, String message, bool failed});
+
+/// Looks for a newer build. Never throws, so many checks can run at once.
+Future<UpdateCheck> checkForUpdate(App app) async {
+  UpdateCheck skip(String message) =>
+      (release: null, message: message, failed: false);
+
   final updateInfo = app.updateInfo;
   if (updateInfo == null) {
-    return print('${app.id}: no update source; set one with kuri source');
+    return skip('no update source; set one with kuri source');
   }
-  if (app.pinned) return print('${app.id}: pinned at ${app.current.version}');
-
-  final release = await resolve(updateInfo);
-  if (await app.isCurrent(release)) return print('${app.id}: up to date');
-  if (checkOnly) {
+  if (app.pinned) return skip('pinned at ${app.current.version}');
+  try {
+    final release = await resolve(updateInfo);
+    if (await app.isCurrent(release)) {
+      return skip('up to date (${formatSize(app.size)})');
+    }
     final next = release.version ?? 'new build';
-    return print('${app.id}: ${app.current.version} → $next');
+    final size = release.size;
+    final download = size == null ? '' : ' (${formatSize(size)})';
+    return (
+      release: release,
+      message: '${app.current.version} → $next$download',
+      failed: false,
+    );
+  } on Exception catch (e) {
+    return (release: null, message: '$e', failed: true);
   }
+}
 
+Future<void> installUpdate(App app, Release release) async {
   await withStaging((dir) async {
     final staged = File(p.join(dir.path, 'app.AppImage'));
     await download(release, staged);
@@ -155,16 +170,16 @@ Future<void> update(App app, {required bool checkOnly}) async {
       app.previous = app.current;
     }
     staged.renameSync(app.file.path);
-    final oldVersion = app.current.version;
     app.current = Build(
       version: release.version ?? entry.version ?? 'unknown',
       releaseId: release.id,
+      digest: release.digest,
       signingKey: image.signingKey,
     );
     app.updatedAt = DateTime.now();
     app.save();
     await entry.install(app);
-    print('${app.id}: $oldVersion → ${app.current.version}');
+    print('${app.id}: updated');
   });
 }
 
@@ -251,11 +266,13 @@ Future<int> doctor({required bool fix}) async {
   }
 
   final path = (Platform.environment['PATH'] ?? '').split(':');
-  if (!path.contains(binDir)) {
+  if (!path.map(p.normalize).contains(binDir)) {
     report('$binDir is not on PATH, so app commands will not be found');
   }
-  if (!exists('/dev/fuse'))
-    report('/dev/fuse is missing: load the fuse module');
+  // Not exists(): Dart reports device files as having no type.
+  if (!File('/dev/fuse').existsSync()) {
+    report('/dev/fuse is missing: run sudo modprobe fuse');
+  }
   if (![
     'fusermount',
     'fusermount3',
@@ -265,7 +282,7 @@ Future<int> doctor({required bool fix}) async {
   if (!await _hasLibFuse2()) {
     report(
       'libfuse.so.2 is missing, which many AppImages need: install libfuse2 '
-      '(Debian, Ubuntu, openSUSE), fuse-libs (Fedora) or fuse2 (Arch)',
+      '(Debian, Ubuntu, openSUSE), fuse-libs (Fedora), fuse2 (Arch) or fuse (Void)',
     );
   }
 
@@ -294,11 +311,12 @@ Future<int> doctor({required bool fix}) async {
   if (entries.existsSync()) {
     for (final file in entries.listSync().whereType<File>()) {
       if (!file.path.endsWith('.desktop')) continue;
-      final target = RegExp(
-        r'^Exec=.*?"?(/[^"\n]*?\.appimage)',
+      final match = RegExp(
+        r'^Exec=.*?(?:"(/[^"\n]+\.appimage)"|(?<=[=\s])(/[^\s"]+\.appimage)(?!\S))',
         multiLine: true,
         caseSensitive: false,
-      ).firstMatch(file.readAsStringSync())?[1];
+      ).firstMatch(file.readAsStringSync(encoding: lenientUtf8));
+      final target = match?[1] ?? match?[2];
       if (target != null && !exists(target)) {
         report('${file.path} points to missing $target; delete the entry');
       }

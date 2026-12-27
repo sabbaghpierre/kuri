@@ -36,9 +36,10 @@ class DesktopEntry {
   }) async {
     await image.makeExecutable();
     final file = await image.extractDesktopFile(workDir);
+    if (file == null) print('No menu entry found inside; using a basic one');
     final entry = DesktopEntry._(
       file == null ? '$fallbackName.desktop' : p.basename(file.path),
-      file?.readAsStringSync() ??
+      file?.readAsStringSync(encoding: lenientUtf8) ??
           '[Desktop Entry]\nType=Application\nName=$fallbackName\nExec=app\n',
       null,
     );

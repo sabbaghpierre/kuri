@@ -123,10 +123,20 @@ Future<int> run(ArgResults args) async {
 
 Future<int> updateAll(List<String> ids, {required bool checkOnly}) async {
   final apps = ids.isEmpty ? App.all() : ids.map(App.find).toList();
+  final checks = apps.map(checkForUpdate).toList(); // All run at once.
   var failed = false;
-  for (final app in apps) {
+  for (final (index, app) in apps.indexed) {
+    final check = await checks[index];
+    if (check.failed) {
+      stderr.writeln('${app.id}: ${check.message}');
+      failed = true;
+      continue;
+    }
+    print('${app.id}: ${check.message}');
+    final release = check.release;
+    if (release == null || checkOnly) continue;
     try {
-      await update(app, checkOnly: checkOnly);
+      await installUpdate(app, release);
     } on Exception catch (e) {
       stderr.writeln('${app.id}: $e');
       failed = true;
@@ -154,7 +164,7 @@ Name:      ${app.name}
 Version:   ${app.current.version}${app.pinned ? ' (pinned)' : ''}
 Previous:  ${app.previous?.version ?? 'none'}
 Source:    ${app.updateInfo ?? 'none'}
-Size:      ${(app.size / 1000000).toStringAsFixed(1)} MB
+Size:      ${formatSize(app.size)}
 Updated:   ${app.updatedAt.toString().split('.').first}
 File:      ${app.file.path}''');
 }

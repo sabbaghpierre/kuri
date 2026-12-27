@@ -7,21 +7,31 @@ import 'common.dart';
 import 'releases.dart';
 
 class Build {
-  Build({required this.version, this.releaseId, this.signingKey});
+  Build({
+    required this.version,
+    this.releaseId,
+    this.signingKey,
+    String? digest,
+  }) : digests = {if (digest != null) digest.split(':').first: digest};
 
   Build.fromJson(Map<String, dynamic> json)
     : version = json['version'] as String,
       releaseId = json['releaseId'] as String?,
-      signingKey = json['signingKey'] as String?;
+      signingKey = json['signingKey'] as String?,
+      digests = {...?(json['digests'] as Map?)?.cast<String, String>()};
 
   final String version;
   final String? releaseId;
   final String? signingKey;
 
+  /// Known checksums by algorithm, so large files are hashed only once.
+  final Map<String, String> digests;
+
   Map<String, dynamic> toJson() => {
     'version': version,
     'releaseId': releaseId,
     'signingKey': signingKey,
+    'digests': digests,
   };
 }
 
@@ -89,11 +99,35 @@ class App {
       (throw KuriException('"$id" is not installed; see kuri list'));
 
   Future<bool> isCurrent(Release release) async {
+    if (!file.existsSync()) return false;
+    // Some apps replace their own file, which makes the saved details stale.
+    if (file.lastModifiedSync().isAfter(updatedAt)) {
+      current = Build(version: 'unknown', signingKey: current.signingKey);
+      updatedAt = DateTime.now();
+      save();
+    }
     if (current.releaseId == release.id) return true;
+
     final digest = release.digest;
-    return digest != null &&
-        file.existsSync() &&
-        await digestOf(file, digest.split(':').first) == digest;
+    if (digest == null) {
+      // For a file of unknown origin, an equal size is the best evidence.
+      if (current.releaseId != null || release.size != size) return false;
+    } else {
+      final algorithm = digest.split(':').first;
+      if (!current.digests.containsKey(algorithm)) {
+        current.digests[algorithm] = await digestOf(file, algorithm);
+        save();
+      }
+      if (current.digests[algorithm] != digest) return false;
+    }
+    current = Build(
+      version: release.version ?? current.version,
+      releaseId: release.id,
+      digest: digest,
+      signingKey: current.signingKey,
+    );
+    save();
+    return true;
   }
 
   void save() => File(p.join(dir.path, 'app.json'))

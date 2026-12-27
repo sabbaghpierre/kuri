@@ -64,13 +64,16 @@ Future<(Release, String? updateInfo)> resolveTarget(
   if (uri.path.endsWith('.zsync')) {
     return (await _resolveZsync(uri), 'zsync|$target');
   }
+  final link = await _resolveLink(uri);
   final type = (await _head(uri)).headers.contentType?.mimeType ?? '';
-  if (type.startsWith('text/') || type.endsWith('json')) {
+  // Some servers label AppImages as text.
+  final isAppImage = link.assetName.toLowerCase().endsWith('.appimage');
+  if (!isAppImage && (type.startsWith('text/') || type.endsWith('json'))) {
     final release = await _resolvePage(uri, asset ?? '*');
     return (release, 'page|$target|${asset ?? _patternFor(release)}');
   }
   final fixed = findVersion(uri.path) != null;
-  return (await _resolveLink(uri), fixed ? null : 'link|$target');
+  return (link, fixed ? null : 'link|$target');
 }
 
 /// Resolves a GitHub `owner/repo`, repository URL or release asset URL.
@@ -164,6 +167,7 @@ Future<Release> _resolveGitHub(
         url: url,
         version: version,
         digest: digest,
+        size: _parseSize(row),
         assetName: url.pathSegments.last,
       ),
     );
@@ -171,17 +175,37 @@ Future<Release> _resolveGitHub(
   return _pickAsset(assets, assetPattern.replaceFirst(RegExp(r'\.zsync$'), ''));
 }
 
+/// Reads only the redirect, because the release page itself is slow to load.
 Future<String?> _latestStableTag(String owner, String repo) async {
-  final response = await _get(
-    Uri.parse('https://github.com/$owner/$repo/releases/latest'),
-  );
-  await response.drain<void>();
-  // Redirects to the release, or to the release list when there is no stable.
-  return _tagIn(response.redirects.lastOrNull?.location.toString() ?? '');
+  var uri = Uri.parse('https://github.com/$owner/$repo/releases/latest');
+  // A renamed project redirects to its new name first.
+  for (var hop = 0; hop < 3; hop++) {
+    final request = await _client.headUrl(uri);
+    request.followRedirects = false;
+    final response = await request.close();
+    await response.drain<void>();
+    final location = response.headers.value('location');
+    if (response.statusCode >= 400 && response.statusCode != 404) {
+      throw KuriException('GitHub returned HTTP ${response.statusCode}');
+    }
+    if (location == null) return null;
+    final tag = _tagIn(location);
+    if (tag != null) return tag;
+    uri = uri.resolve(location);
+  }
+  return null;
 }
 
 Future<String?> _newestTag(String owner, String repo) async =>
     _tagIn(await _gitHubPage('$owner/$repo/releases.atom') ?? '');
+
+/// Reads a rounded size such as `58.9 MB` from a release page.
+int? _parseSize(String row) {
+  final match = RegExp(r'>([\d.]+) (Bytes|KB|MB|GB)<').firstMatch(row);
+  if (match == null) return null;
+  const units = {'Bytes': 1, 'KB': 1 << 10, 'MB': 1 << 20, 'GB': 1 << 30};
+  return (double.parse(match[1]!) * units[match[2]]!).round();
+}
 
 String? _tagIn(String text) {
   final tag = RegExp('/releases/tag/([^"?#]+)').firstMatch(text)?[1];
@@ -249,7 +273,7 @@ Future<Release> _resolveLink(Uri uri) async {
     id: '$url ${response.contentLength} $tag',
     url: url,
     version: findVersion(name),
-    size: response.contentLength,
+    size: response.contentLength < 0 ? null : response.contentLength,
     assetName: name,
   );
 }
@@ -261,7 +285,7 @@ Future<Release> _resolvePage(Uri uri, String assetPattern) async {
     throw KuriException('$uri returned HTTP ${response.statusCode}');
   }
   final assets = <String, Release>{};
-  void addAsset(String link, [Object? sha256]) {
+  void addAsset(String link, [Object? sha256, Object? size]) {
     final url = uri.resolve(link);
     final name = url.pathSegments.last;
     assets['$url'] ??= Release(
@@ -269,6 +293,7 @@ Future<Release> _resolvePage(Uri uri, String assetPattern) async {
       url: url,
       version: findVersion(name),
       digest: sha256 is String ? 'sha256:${sha256.toLowerCase()}' : null,
+      size: size is int ? size : null,
       assetName: name,
     );
   }
@@ -280,14 +305,14 @@ Future<Release> _resolvePage(Uri uri, String assetPattern) async {
       if (value is String &&
           value.startsWith('https://') &&
           value.toLowerCase().endsWith('.appimage')) {
-        addAsset(value, node['sha256']);
+        addAsset(value, node['sha256'], node['size']);
       } else {
         searchJson(value);
       }
     }
   }
 
-  final text = await utf8.decodeStream(response);
+  final text = await lenientUtf8.decodeStream(response);
   if (response.headers.contentType?.mimeType.endsWith('json') ?? false) {
     searchJson(jsonDecode(text));
   } else {
@@ -314,7 +339,7 @@ Future<Release> _resolvePage(Uri uri, String assetPattern) async {
     url: asset.url,
     version: asset.version ?? link?.version,
     digest: digest,
-    size: link?.size,
+    size: link?.size ?? asset.size,
     assetName: asset.assetName,
   );
 }
@@ -358,6 +383,7 @@ Future<Release> _resolveZsync(Uri uri) async {
     id: digest,
     url: uri.resolve(url),
     version: findVersion(header['Filename'] ?? url),
+    size: int.tryParse(header['Length'] ?? ''),
     digest: digest,
   );
 }
@@ -391,8 +417,13 @@ Future<void> download(Release release, File destination) async {
 
 Future<HttpClientResponse> _head(Uri uri) async {
   _requireHttps(uri);
-  final response = await (await _client.headUrl(uri)).close();
+  var response = await (await _client.headUrl(uri)).close();
   await response.drain<void>();
+  if (response.statusCode != 200) {
+    // Some servers reject HEAD, so ask normally and skip the body.
+    response = await _get(uri);
+    await response.listen(null).cancel();
+  }
   if (response.statusCode != 200) {
     throw KuriException('$uri returned HTTP ${response.statusCode}');
   }
