@@ -11,6 +11,7 @@ class Release {
     required this.url,
     this.version,
     this.digest,
+    this.size,
     this.assetName = '',
   });
 
@@ -19,6 +20,7 @@ class Release {
   final Uri url;
   final String? version;
   final String? digest;
+  final int? size;
   final String assetName;
 }
 
@@ -29,23 +31,51 @@ final _client = HttpClient()
 void closeClient() => _client.close(force: true);
 
 final _versionPattern = RegExp(
-  r'\d+(?:\.\d+)+(?:[-.]?(?:alpha|beta|rc|pre)[.-]?\d*)?',
+  r'\d+(?:\.\d+)+(?:[-.]?(?:alpha|beta|rc|pre)[.-]?\d*|-\d{1,2}(?!\w))?',
   caseSensitive: false,
 );
 
 String? findVersion(String text) => _versionPattern.stringMatch(text);
 
-/// Finds the build described by an AppImage update information string.
+/// Finds the build described by an update source: AppImage update information,
+/// or Kuri's own `link|<url>` and `page|<url>|<file pattern>`.
 Future<Release> resolve(String updateInfo) => switch (updateInfo.split('|')) {
   ['gh-releases-zsync', final owner, final repo, final tag, final asset] =>
     _resolveGitHub(owner, repo, tag, asset),
   ['zsync', final url] => _resolveZsync(Uri.parse(url)),
+  ['link', final url] => _resolveLink(Uri.parse(url)),
+  ['page', final url, final asset] => _resolvePage(Uri.parse(url), asset),
   _ => throw KuriException('unsupported update source: $updateInfo'),
 };
 
+/// Finds the build that [target] points to, and the source of its updates.
+/// The source is null for a link to one fixed version.
+Future<(Release, String? updateInfo)> resolveTarget(
+  String target, {
+  String? asset,
+}) async {
+  final gitHub = await _resolveGitHubTarget(target, asset: asset);
+  if (gitHub != null) return gitHub;
+  if (!target.startsWith('https://')) {
+    throw KuriException('"$target" is not a file, https URL or owner/repo');
+  }
+
+  final uri = Uri.parse(target);
+  if (uri.path.endsWith('.zsync')) {
+    return (await _resolveZsync(uri), 'zsync|$target');
+  }
+  final type = (await _head(uri)).headers.contentType?.mimeType ?? '';
+  if (type.startsWith('text/') || type.endsWith('json')) {
+    final release = await _resolvePage(uri, asset ?? '*');
+    return (release, 'page|$target|${asset ?? _patternFor(release)}');
+  }
+  final fixed = findVersion(uri.path) != null;
+  return (await _resolveLink(uri), fixed ? null : 'link|$target');
+}
+
 /// Resolves a GitHub `owner/repo`, repository URL or release asset URL.
 /// Returns null when [target] is none of these.
-Future<(Release, String updateInfo)?> resolveGitHubTarget(
+Future<(Release, String updateInfo)?> _resolveGitHubTarget(
   String target, {
   String? asset,
 }) async {
@@ -205,6 +235,102 @@ String? _archOf(String name) {
   return null;
 }
 
+/// Reads a link that always leads to the latest build.
+Future<Release> _resolveLink(Uri uri) async {
+  final response = await _head(uri);
+  final url = response.redirects.fold(
+    uri,
+    (from, redirect) => from.resolveUri(redirect.location),
+  );
+  final headers = response.headers;
+  final tag = headers.value('etag') ?? headers.value('last-modified');
+  final name = url.pathSegments.lastOrNull ?? '';
+  return Release(
+    id: '$url ${response.contentLength} $tag',
+    url: url,
+    version: findVersion(name),
+    size: response.contentLength,
+    assetName: name,
+  );
+}
+
+/// Finds the newest AppImage linked from a download page or JSON release list.
+Future<Release> _resolvePage(Uri uri, String assetPattern) async {
+  final response = await _get(uri);
+  if (response.statusCode != 200) {
+    throw KuriException('$uri returned HTTP ${response.statusCode}');
+  }
+  final assets = <String, Release>{};
+  void addAsset(String link, [Object? sha256]) {
+    final url = uri.resolve(link);
+    final name = url.pathSegments.last;
+    assets['$url'] ??= Release(
+      id: '$url',
+      url: url,
+      version: findVersion(name),
+      digest: sha256 is String ? 'sha256:${sha256.toLowerCase()}' : null,
+      assetName: name,
+    );
+  }
+
+  void searchJson(Object? node) {
+    if (node is List) node.forEach(searchJson);
+    if (node is! Map) return;
+    for (final value in node.values) {
+      if (value is String &&
+          value.startsWith('https://') &&
+          value.toLowerCase().endsWith('.appimage')) {
+        addAsset(value, node['sha256']);
+      } else {
+        searchJson(value);
+      }
+    }
+  }
+
+  final text = await utf8.decodeStream(response);
+  if (response.headers.contentType?.mimeType.endsWith('json') ?? false) {
+    searchJson(jsonDecode(text));
+  } else {
+    final links = RegExp(
+      r'''(?:https://|/)[^\s"'<>()\\]+\.appimage(?=["'\s<?\\])''',
+      caseSensitive: false,
+    );
+    links.allMatches(text).forEach((match) => addAsset(match[0]!));
+  }
+
+  final newest = assets.values.fold<String?>(
+    null,
+    (best, asset) =>
+        _compareVersions(asset.version, best) > 0 ? asset.version : best,
+  );
+  final asset = _pickAsset(
+    assets.values.where((asset) => asset.version == newest).toList(),
+    assetPattern,
+  );
+  final digest = asset.digest;
+  final link = digest == null ? await _resolveLink(asset.url) : null;
+  return Release(
+    id: digest ?? link!.id,
+    url: asset.url,
+    version: asset.version ?? link?.version,
+    digest: digest,
+    size: link?.size,
+    assetName: asset.assetName,
+  );
+}
+
+int _compareVersions(String? a, String? b) {
+  List<int> numbers(String? version) => [
+    for (final match in RegExp(r'\d+').allMatches(version ?? ''))
+      int.parse(match[0]!),
+  ];
+  final left = numbers(a), right = numbers(b);
+  for (var i = 0; i < left.length && i < right.length; i++) {
+    if (left[i] != right[i]) return left[i].compareTo(right[i]);
+  }
+  return left.length.compareTo(right.length);
+}
+
 /// Reads the text header of a .zsync file, which describes the full build.
 Future<Release> _resolveZsync(Uri uri) async {
   final response = await _get(uri);
@@ -263,8 +389,22 @@ Future<void> download(Release release, File destination) async {
   }
 }
 
-Future<HttpClientResponse> _get(Uri uri) async {
+Future<HttpClientResponse> _head(Uri uri) async {
+  _requireHttps(uri);
+  final response = await (await _client.headUrl(uri)).close();
+  await response.drain<void>();
+  if (response.statusCode != 200) {
+    throw KuriException('$uri returned HTTP ${response.statusCode}');
+  }
+  return response;
+}
+
+void _requireHttps(Uri uri) {
   if (uri.scheme != 'https') throw KuriException('refusing non-HTTPS URL $uri');
+}
+
+Future<HttpClientResponse> _get(Uri uri) async {
+  _requireHttps(uri);
   final request = await _client.getUrl(uri);
   return request.close();
 }

@@ -31,7 +31,12 @@ Each app gets a menu entry, an icon and a terminal command.
 
 ## Good to know
 
-- Updates work for apps from GitHub, or with update information embedded in the AppImage. For others, such as a file you downloaded yourself, set a GitHub project, GitHub download link or `.zsync` URL with `kuri source`.
+- Updates work for apps from GitHub, or with update information embedded in the AppImage. For others, use `kuri source` with a GitHub project, a link that always leads to the latest version, a download page or JSON release list that links to the AppImage, or a `.zsync` URL:
+
+  ```sh
+  kuri source my-app https://example.com/download/latest/linux
+  kuri source my-app https://example.com/downloads
+  ```
 - Published checksums are verified. Embedded signatures are not, but Kuri asks before updating if the signing key changes.
 - Kuri runs an AppImage's built-in extractor to read its icon and menu entry, so only add files you trust.
 - Old "type 1" AppImages are not supported.

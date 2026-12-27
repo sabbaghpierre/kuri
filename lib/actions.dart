@@ -8,67 +8,59 @@ import 'common.dart';
 import 'desktop.dart';
 import 'releases.dart';
 
-Future<void> add(String target, {String? name, String? asset}) =>
-    withStaging((dir) async {
-      final staged = File(p.join(dir.path, 'app.AppImage'));
-      final local = File(target);
-      Release? release;
-      String? updateInfo;
-      if (local.existsSync()) {
-        await local.copy(staged.path);
-      } else {
-        final gitHub = await resolveGitHubTarget(target, asset: asset);
-        if (gitHub != null) {
-          (release, updateInfo) = gitHub;
-        } else if (target.startsWith('https://')) {
-          release = Release(id: target, url: Uri.parse(target));
-        } else {
-          throw KuriException('"$target" is not a file, URL or owner/repo');
-        }
-        await download(release, staged);
-      }
+Future<void> add(String target, {String? name, String? asset}) => withStaging((
+  dir,
+) async {
+  final staged = File(p.join(dir.path, 'app.AppImage'));
+  final local = File(target);
+  Release? release;
+  String? updateInfo;
+  if (local.existsSync()) {
+    await local.copy(staged.path);
+  } else {
+    (release, updateInfo) = await resolveTarget(target, asset: asset);
+    await download(release, staged);
+  }
 
-      final image = AppImage.open(staged);
-      final fileName = local.existsSync()
-          ? p.basename(target)
-          : Uri.parse(target).pathSegments.last;
-      final entry = await DesktopEntry.read(
-        image,
-        dir,
-        fallbackName: p.basenameWithoutExtension(fileName),
-      );
-      final displayName = entry.name ?? fileName;
-      final id = _slug(name ?? displayName);
-      if (App.all().any((app) => app.id == id)) {
-        throw KuriException(
-          '"$id" is already installed; update it, or pass --name',
-        );
-      }
+  final image = AppImage.open(staged);
+  final fileName = release?.url.pathSegments.lastOrNull ?? p.basename(target);
+  final entry = await DesktopEntry.read(
+    image,
+    dir,
+    fallbackName: p.basenameWithoutExtension(fileName),
+  );
+  final displayName = entry.name ?? fileName;
+  final id = _slug(name ?? displayName);
+  if (App.all().any((app) => app.id == id)) {
+    throw KuriException(
+      '"$id" is already installed; update it, or pass --name',
+    );
+  }
 
-      final app = App(
-        id: id,
-        name: displayName,
-        updateInfo: updateInfo ?? image.updateInfo,
-        updatedAt: DateTime.now(),
-        current: Build(
-          version:
-              release?.version ??
-              entry.version ??
-              findVersion(fileName) ??
-              'unknown',
-          releaseId: release?.id,
-          signingKey: image.signingKey,
-        ),
-      );
-      app.dir.createSync(recursive: true);
-      staged.renameSync(app.file.path);
-      app.save();
-      await entry.install(app);
-      print('Installed ${app.name} ${app.current.version} as "$id"');
-      if (app.updateInfo == null) {
-        print('To get updates, run: kuri source $id <owner/repo | URL>');
-      }
-    });
+  final app = App(
+    id: id,
+    name: displayName,
+    updateInfo: updateInfo ?? image.updateInfo,
+    updatedAt: DateTime.now(),
+    current: Build(
+      version:
+          release?.version ??
+          entry.version ??
+          findVersion(fileName) ??
+          'unknown',
+      releaseId: release?.id,
+      signingKey: image.signingKey,
+    ),
+  );
+  app.dir.createSync(recursive: true);
+  staged.renameSync(app.file.path);
+  app.save();
+  await entry.install(app);
+  print('Installed ${app.name} ${app.current.version} as "$id"');
+  if (app.updateInfo == null) {
+    print('To get updates, run: kuri source $id <owner/repo | URL>');
+  }
+});
 
 String _slug(String text) {
   final slug = text
@@ -111,19 +103,16 @@ Future<void> adopt(List<String> dirs) async {
 
 /// Chooses where [app] gets its updates from.
 Future<void> setSource(App app, String target, {String? asset}) async {
-  final Release release;
-  final String updateInfo;
-  if (target.endsWith('.zsync')) {
-    updateInfo = 'zsync|$target';
-    release = await resolve(updateInfo);
-  } else {
-    (release, updateInfo) =
-        await resolveGitHubTarget(target, asset: asset) ??
-        (throw KuriException(
-          '"$target" is not a GitHub project, GitHub download or .zsync URL',
-        ));
+  final (release, updateInfo) = await resolveTarget(target, asset: asset);
+  if (updateInfo == null) {
+    throw KuriException(
+      'that link is for one fixed version; use a "latest" link or the '
+      'download page instead',
+    );
   }
-  if (await app.isCurrent(release)) {
+  // Without a checksum, an equal size avoids downloading the same file again.
+  final sameSize = release.digest == null && release.size == app.size;
+  if (sameSize || await app.isCurrent(release)) {
     app.current = Build(
       version: release.version ?? app.current.version,
       releaseId: release.id,
