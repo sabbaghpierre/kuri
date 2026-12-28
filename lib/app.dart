@@ -88,6 +88,8 @@ class App {
 
   Directory get dir => Directory(p.join(_root.path, id));
   File get file => File(p.join(dir.path, '$id.AppImage'));
+  File get _json => File(p.join(dir.path, 'app.json'));
+  File get _foundUpdate => File(p.join(dir.path, 'update.json'));
   File get previousFile => File(p.join(dir.path, 'previous.AppImage'));
   Link get command => Link(p.join(binDir, id));
   int get size => file.existsSync() ? file.lengthSync() : 0;
@@ -123,6 +125,31 @@ class App {
       save();
     }
     return left.digests[algorithm] == digest;
+  }
+
+  /// The update found within the last hour, unless the app changed since then.
+  Release? get foundUpdate {
+    if (!_foundUpdate.existsSync()) return null;
+    final foundAt = _foundUpdate.lastModifiedSync();
+    if (foundAt.isBefore(_json.lastModifiedSync()) ||
+        DateTime.now().difference(foundAt) > const Duration(hours: 1)) {
+      return null;
+    }
+    try {
+      return Release.fromJson(
+        jsonDecode(_foundUpdate.readAsStringSync()) as Map<String, dynamic>,
+      );
+    } on FormatException {
+      return null; // Another Kuri is writing it.
+    }
+  }
+
+  set foundUpdate(Release? release) {
+    if (release != null) {
+      _foundUpdate.writeAsStringSync(jsonEncode(release));
+    } else if (_foundUpdate.existsSync()) {
+      _foundUpdate.deleteSync();
+    }
   }
 
   static List<App> all() {
@@ -178,7 +205,7 @@ class App {
   }
 
   void save() {
-    final path = p.join(dir.path, 'app.json');
+    final path = _json.path;
     // Renaming replaces the old file in one step, so it is never half-written.
     File('$path.$pid')
       ..writeAsStringSync(const JsonEncoder.withIndent('  ').convert(toJson()))

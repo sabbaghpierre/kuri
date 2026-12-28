@@ -144,7 +144,9 @@ Future<int> updateAll(List<String> ids, {required bool checkOnly}) async {
     return 0;
   }
   if (stdout.hasTerminal) stdout.write('Checking for updates…');
-  final checks = await Future.wait(apps.map(checkForUpdate));
+  final checks = await Future.wait(
+    apps.map((app) => checkForUpdate(app, reuse: !checkOnly)),
+  );
   if (stdout.hasTerminal) stdout.write('\r\x1b[K');
 
   // Without names, apps that need no attention are only counted.

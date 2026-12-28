@@ -15,6 +15,14 @@ class Release {
     this.assetName = '',
   });
 
+  Release.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      url = Uri.parse(json['url'] as String),
+      version = json['version'] as String?,
+      digest = json['digest'] as String?,
+      size = json['size'] as int?,
+      assetName = json['assetName'] as String;
+
   /// Changes whenever the published file changes.
   final String id;
   final Uri url;
@@ -25,6 +33,15 @@ class Release {
 
   /// Whether newer releases were passed over because they have no AppImage.
   bool isLookedBack = false;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'url': '$url',
+    'version': version,
+    'digest': digest,
+    'size': size,
+    'assetName': assetName,
+  };
 }
 
 final _client = HttpClient()

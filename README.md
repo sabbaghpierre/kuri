@@ -1,6 +1,6 @@
-# Kuri
+# Kuri: AppImage manager for Linux
 
-Install, update, roll back and cleanly remove AppImages on Linux. No root needed.
+Install, update, roll back and cleanly remove AppImages from the terminal, with a TUI or simple commands. No root needed.
 
 ![Illustrated demo: adding, updating, rolling back and removing an app](demo/demo.gif)
 
@@ -29,7 +29,7 @@ kuri remove localsend           # --purge also offers to delete its data
 kuri doctor --fix               # repair menu entries, icons and commands
 ```
 
-Each app gets a menu entry, an icon and a terminal command.
+Each app gets a menu entry, an icon and a terminal command. Interrupted downloads continue where they stopped, and the app browser shows changelogs for apps from GitHub.
 
 ## Good to know
 

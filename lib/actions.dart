@@ -131,7 +131,8 @@ enum UpdateStatus { available, current, skipped, pinned, noSource, failed }
 typedef UpdateCheck = ({UpdateStatus status, String message, Release? release});
 
 /// Looks for a newer build. Never throws, so many checks can run at once.
-Future<UpdateCheck> checkForUpdate(App app) async {
+/// With [reuse], an update that was found recently is not looked up again.
+Future<UpdateCheck> checkForUpdate(App app, {bool reuse = false}) async {
   UpdateCheck result(UpdateStatus status, String message, [Release? release]) =>
       (status: status, message: message, release: release);
 
@@ -141,10 +142,12 @@ Future<UpdateCheck> checkForUpdate(App app) async {
   }
   if (app.pinned) return result(.pinned, 'pinned at ${app.current.version}');
   try {
-    final release = await resolve(updateInfo).timeout(
-      const Duration(seconds: 30),
-      onTimeout: () => throw KuriException('the server did not answer'),
-    );
+    final release =
+        (reuse ? app.foundUpdate : null) ??
+        await resolve(updateInfo).timeout(
+          const Duration(seconds: 30),
+          onTimeout: () => throw KuriException('the server did not answer'),
+        );
     final isCurrent = await app.isCurrent(release);
     final version = app.current.version;
     if (isCurrent ||
@@ -155,6 +158,7 @@ Future<UpdateCheck> checkForUpdate(App app) async {
       final skipped = release.version ?? 'the version you left';
       return result(.skipped, 'skipping $skipped until a newer version is out');
     }
+    app.foundUpdate = release;
     final next = release.version ?? 'new build';
     return result(.available, '$version → $next', release);
   } catch (e) {
@@ -163,6 +167,7 @@ Future<UpdateCheck> checkForUpdate(App app) async {
 }
 
 Future<void> installUpdate(App app, Release release) async {
+  app.foundUpdate = null; // If this fails, the next try looks again.
   await withStaging((dir) async {
     final staged = File(p.join(dir.path, 'app.AppImage'));
     await download(release, staged);
