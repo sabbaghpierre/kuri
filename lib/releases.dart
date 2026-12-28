@@ -92,7 +92,7 @@ Future<(Release, String? updateInfo)> resolveTarget(
     return (await _resolveZsync(uri), 'zsync|$target');
   }
   final link = await _resolveLink(uri);
-  final type = (await _head(uri)).headers.contentType?.mimeType ?? '';
+  final type = (await _head(uri)).response.headers.contentType?.mimeType ?? '';
   // Some servers label AppImages as text.
   final isAppImage = link.assetName.toLowerCase().endsWith('.appimage');
   if (!isAppImage && (type.startsWith('text/') || type.endsWith('json'))) {
@@ -392,13 +392,8 @@ String? _archOf(String name) {
 
 /// Reads a link that always leads to the latest build.
 Future<Release> _resolveLink(Uri uri) async {
-  final response = await _head(uri);
-  final hops = [uri];
-  for (final redirect in response.redirects) {
-    hops.add(hops.last.resolveUri(redirect.location));
-  }
+  final (:response, :hops) = await _head(uri);
   final url = hops.last;
-  _requireHttps(url);
   final headers = response.headers;
   final tag = headers.value('etag') ?? headers.value('last-modified');
   // File servers often use a meaningless name at the end of the redirects.
@@ -528,33 +523,50 @@ Future<Release> _resolveZsync(Uri uri) async {
   );
 }
 
-Future<HttpClientResponse> _head(Uri uri) async {
-  _requireHttps(uri);
-  var response = await (await _client.headUrl(uri)).close();
-  await response.drain<void>();
-  if (response.statusCode != 200) {
-    // Some servers reject HEAD, so ask normally and skip the body.
-    response = await httpGet(uri);
-    await response.listen(null).cancel();
-  }
-  if (response.statusCode != 200) {
-    throw KuriException('$uri returned HTTP ${response.statusCode}');
-  }
-  return response;
-}
+/// A response, and every address on the way to it.
+typedef _Answer = ({HttpClientResponse response, List<Uri> hops});
 
-void _requireHttps(Uri uri) {
-  if (uri.scheme != 'https') throw KuriException('refusing non-HTTPS URL $uri');
+Future<_Answer> _head(Uri uri) async {
+  var answer = await _send('HEAD', uri);
+  await answer.response.drain<void>();
+  if (answer.response.statusCode != 200) {
+    // Some servers reject HEAD, so ask normally and skip the body.
+    answer = await _send('GET', uri);
+    await answer.response.listen(null).cancel();
+  }
+  if (answer.response.statusCode != 200) {
+    throw KuriException('$uri returned HTTP ${answer.response.statusCode}');
+  }
+  return answer;
 }
 
 /// With [from], asks for only the part of the file after that many bytes.
-Future<HttpClientResponse> httpGet(Uri uri, {int from = 0}) async {
-  _requireHttps(uri);
-  final request = await _client.getUrl(uri);
-  if (from > 0) {
-    request.headers
-      ..set('range', 'bytes=$from-')
-      ..set('accept-encoding', 'identity');
+Future<HttpClientResponse> httpGet(Uri uri, {int from = 0}) async =>
+    (await _send('GET', uri, from: from)).response;
+
+/// Follows redirects itself, because Dart would also follow them to plain
+/// HTTP, where anyone on the network can replace the answer.
+Future<_Answer> _send(String method, Uri uri, {int from = 0}) async {
+  final hops = [uri];
+  while (hops.length <= 10) {
+    final url = hops.last;
+    if (url.scheme != 'https') {
+      throw KuriException('refusing non-HTTPS URL $url');
+    }
+    final request = await _client.openUrl(method, url);
+    request.followRedirects = false;
+    if (from > 0) {
+      request.headers
+        ..set('range', 'bytes=$from-')
+        ..set('accept-encoding', 'identity');
+    }
+    final response = await request.close();
+    final location = response.headers.value('location');
+    if (!response.isRedirect || location == null) {
+      return (response: response, hops: hops);
+    }
+    await response.drain<void>();
+    hops.add(url.resolve(location));
   }
-  return request.close();
+  throw KuriException('$uri redirects too many times');
 }
