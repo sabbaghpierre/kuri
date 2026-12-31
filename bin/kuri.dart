@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -5,7 +6,9 @@ import 'dart:math';
 import 'package:args/args.dart';
 import 'package:kuri/actions.dart';
 import 'package:kuri/app.dart';
+import 'package:kuri/changelog.dart';
 import 'package:kuri/common.dart';
+import 'package:kuri/completion.dart';
 import 'package:kuri/releases.dart';
 import 'package:kuri/tui.dart';
 
@@ -21,15 +24,18 @@ kuri: install, update, roll back and cleanly remove AppImages
   kuri adopt [folder...]               Import AppImages you already have
   kuri list [--json]                   Show installed apps
   kuri info <app> [--json]             Show details about an app
+  kuri changelog <app>                 Show what's new in an app
   kuri update [app...] [--check]       Update apps, or only check for updates
   kuri source <app> <owner/repo | URL> Choose where an app gets its updates
       --asset <pattern>                Choose a GitHub file
   kuri rollback <app>                  Return to the previous version
   kuri pin <app>                       Stop updating an app
   kuri unpin <app>                     Allow updates again
-  kuri remove <app> [--purge]          Remove an app; --purge also offers its data
+  kuri remove <app> [--purge] [--yes]  Remove an app; --purge also offers its data
+                                       and --yes removes the app without asking
   kuri doctor [--fix]                  Find problems and repair integration
   kuri self-update [--check]           Update Kuri itself
+  kuri completion <bash | zsh | fish>  Print a script for tab completion
 
   kuri --version | --help''';
 
@@ -43,20 +49,32 @@ ArgParser buildParser() {
   parser.addCommand('adopt');
   parser.addCommand('list').addFlag('json', negatable: false);
   parser.addCommand('info').addFlag('json', negatable: false);
+  parser.addCommand('changelog');
   parser.addCommand('update').addFlag('check', negatable: false);
   parser.addCommand('self-update').addFlag('check', negatable: false);
   parser.addCommand('source').addOption('asset');
   parser.addCommand('rollback');
   parser.addCommand('pin');
   parser.addCommand('unpin');
-  parser.addCommand('remove').addFlag('purge', negatable: false);
+  parser.addCommand('remove')
+    ..addFlag('purge', negatable: false)
+    ..addFlag('yes', abbr: 'y', negatable: false);
   parser.addCommand('doctor').addFlag('fix', negatable: false);
+  parser.addCommand('completion');
   return parser;
 }
 
 Future<void> main(List<String> arguments) async {
   try {
-    exitCode = await run(buildParser().parse(arguments));
+    exitCode = await runZoned(
+      () => run(buildParser().parse(arguments)),
+      zoneSpecification: ZoneSpecification(
+        print: (_, parent, zone, text) {
+          showStatus(null);
+          parent.print(zone, text);
+        },
+      ),
+    );
   } on FormatException catch (e) {
     stderr.writeln('kuri: ${e.message}\nRun kuri --help for usage');
     exitCode = 2;
@@ -110,6 +128,8 @@ Future<int> run(ArgResults args) async {
       printList(App.all(), json: command.flag('json'));
     case 'info':
       printInfo(App.find(target()), json: command.flag('json'));
+    case 'changelog':
+      await printChangelog(App.find(target()));
     case 'update':
       return updateAll(command.rest, checkOnly: command.flag('check'));
     case 'self-update':
@@ -128,11 +148,26 @@ Future<int> run(ArgResults args) async {
       app.save();
       print('${app.id}: ${command.name}ned at ${app.current.version}');
     case 'remove':
-      await remove(App.find(target()), purge: command.flag('purge'));
+      final app = App.find(target());
+      if (!command.flag('yes')) {
+        if (!stdin.hasTerminal) {
+          throw KuriException('pass --yes to remove an app from a script');
+        }
+        if (!await confirm('Remove ${app.name}?')) return 1;
+      }
+      await remove(app, purge: command.flag('purge'));
     case 'doctor':
       final (:problems, :repairable) = await doctor(fix: command.flag('fix'));
       if (repairable > 0) print('Run kuri doctor --fix to repair $repairable');
       return problems == 0 ? 0 : 1;
+    case 'completion':
+      final shell = target();
+      // The scripts call this to complete app ids.
+      if (shell == 'apps') {
+        App.all().map((app) => app.id).forEach(print);
+      } else {
+        print(completionScript(shell, buildParser()));
+      }
   }
   return 0;
 }
@@ -143,11 +178,11 @@ Future<int> updateAll(List<String> ids, {required bool checkOnly}) async {
     print('No apps installed');
     return 0;
   }
-  if (stdout.hasTerminal) stdout.write('Checking for updates…');
+  showStatus('Checking for updates…');
   final checks = await Future.wait(
     apps.map((app) => checkForUpdate(app, reuse: !checkOnly)),
   );
-  if (stdout.hasTerminal) stdout.write('\r\x1b[K');
+  showStatus(null);
 
   // Without names, apps that need no attention are only counted.
   final rows = [
@@ -179,19 +214,51 @@ Future<int> updateAll(List<String> ids, {required bool checkOnly}) async {
   }
   if (ids.isEmpty) printSummary(apps, checks);
 
-  var failed = checks.any((check) => check.status == .failed);
-  if (checkOnly) return failed ? 1 : 0;
-  for (final (app, check) in rows) {
-    final release = check.release;
-    if (release == null) continue;
+  var failed = checks.where((check) => check.status == .failed).length;
+  if (checkOnly) return failed == 0 ? 0 : 1;
+  var updated = 0;
+  final updates = rows.where((row) => row.$2.release != null).toList();
+  for (final (index, (app, check)) in updates.indexed) {
+    statusSubject = ' ${app.id} (${index + 1}/${updates.length})';
     try {
-      await installUpdate(app, release);
+      await installUpdate(app, check.release!);
+      print('✓ ${app.id}: ${check.message}');
+      updated++;
     } on Exception catch (e) {
-      stderr.writeln('${app.id}: $e');
-      failed = true;
+      stderr.writeln('✗ ${app.id}: $e');
+      failed++;
     }
   }
-  return failed ? 1 : 0;
+  if (updates.isNotEmpty && updated + failed > 1) {
+    print('$updated updated${failed > 0 ? ', $failed failed' : ''}');
+  }
+  return failed == 0 ? 0 : 1;
+}
+
+/// Shows what changed in the available update, or else in the installed build.
+Future<void> printChangelog(App app) async {
+  showStatus('Looking for the changelog…');
+  try {
+    final check = await checkForUpdate(app, reuse: true);
+    if (check.status == .failed) throw KuriException(check.message);
+    final release = check.release;
+    final version = release?.version ?? app.current.version;
+    final text =
+        await findChangelog(
+          app.updateInfo ?? '',
+          version,
+          release?.url,
+        ).timeout(
+          const Duration(seconds: 30),
+          onTimeout: () => throw KuriException('the server did not answer'),
+        );
+    if (text == null) {
+      throw KuriException('no changelog found for ${app.id} $version');
+    }
+    print("What's new in ${app.name} $version\n\n$text");
+  } finally {
+    showStatus(null);
+  }
 }
 
 void printSummary(List<App> apps, List<UpdateCheck> checks) {
@@ -219,7 +286,11 @@ void printList(List<App> apps, {required bool json}) {
   final width = longest(apps.map((app) => app.id));
   for (final app in apps) {
     final pinned = app.pinned ? '  (pinned)' : '';
-    print('${app.id.padRight(width)}  ${app.current.version}$pinned');
+    final found = app.foundUpdate;
+    final update = found == null
+        ? ''
+        : '  (${found.version ?? 'new build'} available)';
+    print('${app.id.padRight(width)}  ${app.current.version}$pinned$update');
   }
 }
 

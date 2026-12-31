@@ -129,26 +129,33 @@ class App {
 
   /// The update found within the last hour, unless the app changed since then.
   Release? get foundUpdate {
-    if (!_foundUpdate.existsSync()) return null;
-    final foundAt = _foundUpdate.lastModifiedSync();
-    if (foundAt.isBefore(_json.lastModifiedSync()) ||
-        DateTime.now().difference(foundAt) > const Duration(hours: 1)) {
-      return null;
-    }
     try {
+      if (!_foundUpdate.existsSync()) return null;
+      final foundAt = _foundUpdate.lastModifiedSync();
+      if (foundAt.isBefore(_json.lastModifiedSync()) ||
+          file.existsSync() && file.lastModifiedSync().isAfter(updatedAt) ||
+          DateTime.now().difference(foundAt) > const Duration(hours: 1)) {
+        return null;
+      }
       return Release.fromJson(
         jsonDecode(_foundUpdate.readAsStringSync()) as Map<String, dynamic>,
       );
     } on FormatException {
       return null; // Another Kuri is writing it.
+    } on FileSystemException {
+      return null; // Another Kuri deleted it.
     }
   }
 
   set foundUpdate(Release? release) {
     if (release != null) {
       _foundUpdate.writeAsStringSync(jsonEncode(release));
-    } else if (_foundUpdate.existsSync()) {
-      _foundUpdate.deleteSync();
+      return;
+    }
+    try {
+      if (_foundUpdate.existsSync()) _foundUpdate.deleteSync();
+    } on FileSystemException {
+      // Another Kuri deleted it first.
     }
   }
 

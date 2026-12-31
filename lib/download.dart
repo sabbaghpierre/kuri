@@ -36,6 +36,7 @@ Future<void> download(Release release, File destination) async {
     await output.close();
   }
 
+  showStatus('Verifying$statusSubject…');
   if (tag.existsSync()) tag.deleteSync();
   final expected = release.digest;
   if (expected != null &&
@@ -125,13 +126,18 @@ Future<void> _fetchRest(
   }
   tag.writeAsStringSync(currentTag ?? '');
 
-  final total = received + response.contentLength;
+  final total = response.contentLength > 0
+      ? received + response.contentLength
+      : null;
   var shown = -1;
   await for (final chunk in response.timeout(_patience)) {
     await output.writeFrom(chunk);
     received += chunk.length;
-    final percent = response.contentLength > 0 ? received * 100 ~/ total : 0;
-    if (percent != shown) showProgress(shown = percent);
+    // Once per percent, or per megabyte when the size is unknown.
+    final step = total == null ? received ~/ 1e6 : received * 100 ~/ total;
+    if (step == shown) continue;
+    shown = step;
+    showProgress((received: received, total: total));
   }
 }
 

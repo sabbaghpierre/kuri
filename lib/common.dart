@@ -61,20 +61,41 @@ Future<T> withStaging<T>(Future<T> Function(Directory dir) action) async {
   try {
     return await action(dir);
   } finally {
+    showStatus(null);
     await dir.delete(recursive: true);
   }
 }
 
-// How Kuri talks to the user while working. The TUI replaces both.
+// How Kuri talks to the user while working. The TUI replaces these functions.
 
 Future<bool> Function(String question) confirm = (question) async {
   if (!stdin.hasTerminal) return false;
+  showStatus(null);
   stdout.write('$question [y/N] ');
   return stdin.readLineSync()?.trim().toLowerCase() == 'y';
 };
 
-/// Receives the download percentage, then null when the download ends.
-void Function(int? percent) showProgress = (percent) {
+/// Shows what is happening on a line that the next output replaces.
+void Function(String? text) showStatus = (text) {
   if (!stdout.hasTerminal) return;
-  stdout.write(percent == null ? '\r\x1b[K' : '\rDownloading… $percent%');
+  // Without line wrapping, so that clearing one line is always enough.
+  stdout.write('\r\x1b[K\x1b[?7l${text ?? ''}\x1b[?7h');
+};
+
+/// Follows the verb in the status line, such as " firefox (2/5)".
+var statusSubject = '';
+
+/// The [total] is null when the server does not tell it.
+typedef Progress = ({int received, int? total});
+
+/// Receives the download progress, then null when the download ends.
+void Function(Progress? progress) showProgress = (progress) {
+  if (progress == null) return showStatus(null);
+  final (:received, :total) = progress;
+  if (total == null) {
+    return showStatus('Downloading$statusSubject  ${formatSize(received)}');
+  }
+  final percent = received * 100 ~/ total;
+  final bar = ('█' * (percent ~/ 5)).padRight(20, '░');
+  showStatus('Downloading$statusSubject  $bar $percent%');
 };

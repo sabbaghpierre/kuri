@@ -57,7 +57,8 @@ class _Activity {
   final String title;
   final lines = <String>[];
   final scroll = AutoScrollController(); // Keeps the newest line in view.
-  int? progress;
+  common.Progress? progress;
+  String? status;
   String? question;
   Completer<bool>? answer;
   bool done = false;
@@ -105,8 +106,9 @@ class _KuriTuiState extends State<KuriTui> {
   void initState() {
     super.initState();
     common.confirm = _ask;
-    common.showProgress = (percent) =>
-        _refresh(() => _activity?.progress = percent);
+    common.showProgress = (progress) =>
+        _refresh(() => _activity?.progress = progress);
+    common.showStatus = (text) => _refresh(() => _activity?.status = text);
     _reload();
   }
 
@@ -273,6 +275,7 @@ class _KuriTuiState extends State<KuriTui> {
       try {
         final updated = _fresh(app);
         await installUpdate(updated, release);
+        print('${app.id}: updated');
         _checks[app.id] = (
           status: .current,
           message: 'up to date (${updated.current.version})',
@@ -744,13 +747,21 @@ class _KuriTuiState extends State<KuriTui> {
                       ? const TextStyle(color: _bad)
                       : null,
                 ),
-              if (progress != null) ...[
-                Text('Downloading $progress%', style: _mutedText),
-                ProgressBar(value: progress / 100, valueColor: _accent),
-              ] else if (question != null)
+              if (progress case (:final received, :final total?)) ...[
+                Text(
+                  'Downloading ${received * 100 ~/ total}%',
+                  style: _mutedText,
+                ),
+                ProgressBar(value: received / total, valueColor: _accent),
+              ] else if (progress != null)
+                Text(
+                  'Downloading ${common.formatSize(progress.received)}',
+                  style: _mutedText,
+                )
+              else if (question != null)
                 Text(question, style: _bold)
               else if (!activity.done)
-                const Text('Working…', style: _mutedText),
+                Text(activity.status ?? 'Working…', style: _mutedText),
             ],
           ),
         ),

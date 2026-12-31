@@ -23,6 +23,7 @@ Future<void> add(String target, {String? name, String? asset}) =>
         (release, updateInfo) = await resolveTarget(target, asset: asset);
         await download(release, staged);
       }
+      showStatus('Installing…');
 
       final image = AppImage.open(staged);
       final fileName = release?.assetName ?? p.basename(target);
@@ -142,8 +143,9 @@ Future<UpdateCheck> checkForUpdate(App app, {bool reuse = false}) async {
   }
   if (app.pinned) return result(.pinned, 'pinned at ${app.current.version}');
   try {
+    final found = reuse ? app.foundUpdate : null;
     final release =
-        (reuse ? app.foundUpdate : null) ??
+        found ??
         await resolve(updateInfo).timeout(
           const Duration(seconds: 30),
           onTimeout: () => throw KuriException('the server did not answer'),
@@ -152,13 +154,16 @@ Future<UpdateCheck> checkForUpdate(App app, {bool reuse = false}) async {
     final version = app.current.version;
     if (isCurrent ||
         release.isLookedBack && compareVersions(release.version, version) < 0) {
+      app.foundUpdate = null;
       return result(.current, 'up to date ($version)');
     }
     if (await app.skips(release)) {
+      app.foundUpdate = null;
       final skipped = release.version ?? 'the version you left';
       return result(.skipped, 'skipping $skipped until a newer version is out');
     }
-    app.foundUpdate = release;
+    // Saving a reused one again would make it look newly found.
+    if (found == null) app.foundUpdate = release;
     final next = release.version ?? 'new build';
     return result(.available, '$version → $next', release);
   } catch (e) {
@@ -171,6 +176,7 @@ Future<void> installUpdate(App app, Release release) async {
   await withStaging((dir) async {
     final staged = File(p.join(dir.path, 'app.AppImage'));
     await download(release, staged);
+    showStatus('Installing$statusSubject…');
     final image = AppImage.open(staged);
     final oldKey = app.current.signingKey;
     if (oldKey != null &&
@@ -195,7 +201,6 @@ Future<void> installUpdate(App app, Release release) async {
     app.updatedAt = DateTime.now();
     app.save();
     await entry.install(app);
-    print('${app.id}: updated');
   });
 }
 
@@ -222,6 +227,7 @@ Future<void> selfUpdate(String version, {required bool checkOnly}) async {
     }
     staged.renameSync(program);
   } finally {
+    showStatus(null);
     if (staged.existsSync()) staged.deleteSync();
   }
   print('kuri: updated');
