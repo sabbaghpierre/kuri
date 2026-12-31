@@ -97,5 +97,6 @@ void Function(Progress? progress) showProgress = (progress) {
   }
   final percent = received * 100 ~/ total;
   final bar = ('█' * (percent ~/ 5)).padRight(20, '░');
-  showStatus('Downloading$statusSubject  $bar $percent%');
+  final sizes = '${formatSize(received)} / ${formatSize(total)}';
+  showStatus('Downloading$statusSubject  $bar $percent%  $sizes');
 };

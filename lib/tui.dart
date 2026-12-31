@@ -749,7 +749,8 @@ class _KuriTuiState extends State<KuriTui> {
                 ),
               if (progress case (:final received, :final total?)) ...[
                 Text(
-                  'Downloading ${received * 100 ~/ total}%',
+                  'Downloading ${received * 100 ~/ total}%  '
+                  '${common.formatSize(received)} / ${common.formatSize(total)}',
                   style: _mutedText,
                 ),
                 ProgressBar(value: received / total, valueColor: _accent),

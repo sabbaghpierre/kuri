@@ -89,7 +89,7 @@ class App {
   Directory get dir => Directory(p.join(_root.path, id));
   File get file => File(p.join(dir.path, '$id.AppImage'));
   File get _json => File(p.join(dir.path, 'app.json'));
-  File get _foundUpdate => File(p.join(dir.path, 'update.json'));
+  File get _lastCheck => File(p.join(dir.path, 'update.json'));
   File get previousFile => File(p.join(dir.path, 'previous.AppImage'));
   Link get command => Link(p.join(binDir, id));
   int get size => file.existsSync() ? file.lengthSync() : 0;
@@ -127,19 +127,27 @@ class App {
     return left.digests[algorithm] == digest;
   }
 
-  /// The update found within the last hour, unless the app changed since then.
-  Release? get foundUpdate {
+  /// What the last check found, unless the app changed since then. An update is
+  /// remembered for an hour, and that there was none for ten minutes.
+  ({Release? update})? get lastCheck {
     try {
-      if (!_foundUpdate.existsSync()) return null;
-      final foundAt = _foundUpdate.lastModifiedSync();
-      if (foundAt.isBefore(_json.lastModifiedSync()) ||
-          file.existsSync() && file.lastModifiedSync().isAfter(updatedAt) ||
-          DateTime.now().difference(foundAt) > const Duration(hours: 1)) {
+      if (!_lastCheck.existsSync()) return null;
+      final checkedAt = _lastCheck.lastModifiedSync();
+      if (checkedAt.isBefore(_json.lastModifiedSync()) ||
+          file.existsSync() && file.lastModifiedSync().isAfter(updatedAt)) {
         return null;
       }
-      return Release.fromJson(
-        jsonDecode(_foundUpdate.readAsStringSync()) as Map<String, dynamic>,
-      );
+      final json =
+          jsonDecode(_lastCheck.readAsStringSync()) as Map<String, dynamic>;
+      if (json['updateInfo'] != updateInfo) return null;
+      final update = json['update'] as Map<String, dynamic>?;
+      if (update == null && !file.existsSync()) return null;
+      final age = DateTime.now().difference(checkedAt);
+      // The age is negative when the clock was set back.
+      if (age.isNegative || age > Duration(minutes: update == null ? 10 : 60)) {
+        return null;
+      }
+      return (update: update == null ? null : Release.fromJson(update));
     } on FormatException {
       return null; // Another Kuri is writing it.
     } on FileSystemException {
@@ -147,15 +155,17 @@ class App {
     }
   }
 
-  set foundUpdate(Release? release) {
-    if (release != null) {
-      _foundUpdate.writeAsStringSync(jsonEncode(release));
-      return;
-    }
+  set lastCheck(({Release? update})? check) {
     try {
-      if (_foundUpdate.existsSync()) _foundUpdate.deleteSync();
+      if (check != null) {
+        _lastCheck.writeAsStringSync(
+          jsonEncode({'updateInfo': updateInfo, 'update': check.update}),
+        );
+      } else if (_lastCheck.existsSync()) {
+        _lastCheck.deleteSync();
+      }
     } on FileSystemException {
-      // Another Kuri deleted it first.
+      // The next update just looks again.
     }
   }
 

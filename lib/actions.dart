@@ -132,7 +132,7 @@ enum UpdateStatus { available, current, skipped, pinned, noSource, failed }
 typedef UpdateCheck = ({UpdateStatus status, String message, Release? release});
 
 /// Looks for a newer build. Never throws, so many checks can run at once.
-/// With [reuse], an update that was found recently is not looked up again.
+/// With [reuse], the result of a recent check is not looked up again.
 Future<UpdateCheck> checkForUpdate(App app, {bool reuse = false}) async {
   UpdateCheck result(UpdateStatus status, String message, [Release? release]) =>
       (status: status, message: message, release: release);
@@ -143,7 +143,11 @@ Future<UpdateCheck> checkForUpdate(App app, {bool reuse = false}) async {
   }
   if (app.pinned) return result(.pinned, 'pinned at ${app.current.version}');
   try {
-    final found = reuse ? app.foundUpdate : null;
+    final last = reuse ? app.lastCheck : null;
+    if (last != null && last.update == null) {
+      return result(.current, 'up to date (${app.current.version})');
+    }
+    final found = last?.update;
     final release =
         found ??
         await resolve(updateInfo).timeout(
@@ -154,16 +158,16 @@ Future<UpdateCheck> checkForUpdate(App app, {bool reuse = false}) async {
     final version = app.current.version;
     if (isCurrent ||
         release.isLookedBack && compareVersions(release.version, version) < 0) {
-      app.foundUpdate = null;
+      app.lastCheck = found == null ? (update: null) : null;
       return result(.current, 'up to date ($version)');
     }
     if (await app.skips(release)) {
-      app.foundUpdate = null;
+      app.lastCheck = null;
       final skipped = release.version ?? 'the version you left';
       return result(.skipped, 'skipping $skipped until a newer version is out');
     }
     // Saving a reused one again would make it look newly found.
-    if (found == null) app.foundUpdate = release;
+    if (found == null) app.lastCheck = (update: release);
     final next = release.version ?? 'new build';
     return result(.available, '$version → $next', release);
   } catch (e) {
@@ -172,7 +176,7 @@ Future<UpdateCheck> checkForUpdate(App app, {bool reuse = false}) async {
 }
 
 Future<void> installUpdate(App app, Release release) async {
-  app.foundUpdate = null; // If this fails, the next try looks again.
+  app.lastCheck = null; // If this fails, the next try looks again.
   await withStaging((dir) async {
     final staged = File(p.join(dir.path, 'app.AppImage'));
     await download(release, staged);

@@ -286,7 +286,7 @@ void printList(List<App> apps, {required bool json}) {
   final width = longest(apps.map((app) => app.id));
   for (final app in apps) {
     final pinned = app.pinned ? '  (pinned)' : '';
-    final found = app.foundUpdate;
+    final found = app.lastCheck?.update;
     final update = found == null
         ? ''
         : '  (${found.version ?? 'new build'} available)';
